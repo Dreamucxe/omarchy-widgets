@@ -7,7 +7,7 @@ widget "File Spider" {
   background: transparent
   fps: modes.saver ? 15 : (len(active) > 0 ? 60 : 30)
 
-  meta { owl: 21; description: "Neon spider over a 3D map of a folder you choose, with installed coding agents orbiting quietly and the spider swinging idle at the top. Set a folder, tap Globe/Tiles or ↻."; version: "5.2"; license: "MIT"; category: "productivity" }
+  meta { owl: 21; description: "Neon spider over a folder globe with installed coding agents. It hunts while a CLI session is active and swings idle from the top otherwise. Tap Globe/Tiles, set a folder, or tap ↻."; version: "5.4"; license: "MIT"; category: "productivity" }
 
   requires { pacman: ["python"] }
 
@@ -253,11 +253,145 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     col: AGENT_COLS[i % 6]
   }))
   let installedKey = join(installedRows.map(a => a.cli + ":" + a.key), "|")
-  let active = []
-  let activeR = active.map(a => merge(a, {liveTps: 0}))
-  let activeTps = 0
+  let installedBins = join(installedRows.filter(a => a.bin != "").map(a => a.bin), " ")
+
+  // Self-contained live activity probe: samples CPU and I/O of processes
+  // belonging to installed agents. It matches process names/paths only to
+  // find installed agent binaries, never prints args, prompts or file
+  // contents, and outputs only active binary names. A short hold avoids flicker.
+  let livePy = """import glob
+import json
+import os
+import sys
+import time
+
+BINS = set((sys.argv[1] if len(sys.argv) > 1 else "").split())
+CLK = os.sysconf("SC_CLK_TCK")
+HOLD = 9.0
+CPU_ON = 15.0
+IO_ON = 3.0
+STEP = 1.0
+
+
+def scan():
+    procs = {}
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            pid = int(d.rsplit("/", 1)[1])
+            raw = open(d + "/cmdline", "rb").read(4096)
+            argv = [x.decode("utf-8", "replace") for x in raw.split(bytes([0])) if x]
+            st = open(d + "/stat", encoding="utf-8", errors="replace").read()
+            rp = st.rfind(")")
+            if rp < 0:
+                continue
+            comm = st[st.find("(") + 1:rp]
+            rest = st[rp + 2:].split()
+            if len(rest) < 13:
+                continue
+            ppid = int(rest[1])
+            cpu = int(rest[11]) + int(rest[12])
+            rchar = wchar = 0
+            try:
+                lines = open(d + "/io", encoding="utf-8", errors="replace").read().splitlines()
+                for row in lines:
+                    if row.startswith("rchar: "):
+                        rchar = int(row[7:])
+                    elif row.startswith("wchar: "):
+                        wchar = int(row[7:])
+            except Exception:
+                pass
+            procs[pid] = (ppid, comm, argv, cpu, rchar, wchar)
+        except Exception:
+            continue
+    return procs
+
+
+def tokens(comm, argv):
+    found = set()
+    if comm in BINS:
+        found.add(comm)
+    if argv:
+        a0 = os.path.basename(argv[0])
+        for b in BINS:
+            if a0 == b or a0.startswith(b + "-") or a0.startswith(b + "."):
+                found.add(b)
+        for arg in argv[:4]:
+            for part in arg.split("/"):
+                for b in BINS:
+                    if part == b or part.startswith(b + ".") or part.startswith(b + "-"):
+                        found.add(b)
+    return found
+
+
+def owners(procs):
+    children = {}
+    for pid, q in procs.items():
+        children.setdefault(q[0], []).append(pid)
+    roots = []
+    for pid, q in procs.items():
+        ts = tokens(q[1], q[2])
+        if ts:
+            roots.append((pid, sorted(ts)[0]))
+    roots.sort()
+    owner = {}
+    for pid, b in roots:
+        stack = [pid]
+        while stack:
+            p = stack.pop()
+            if p in owner or p not in procs:
+                continue
+            owner[p] = b
+            stack.extend(children.get(p, []))
+    return owner
+
+
+last = {}
+prev = {}
+last_line = ""
+while True:
+    try:
+        procs = scan()
+        owner = owners(procs)
+        now = time.monotonic()
+        metrics = {}
+        for pid, b in owner.items():
+            _, _, _, cpu, rchar, wchar = procs[pid]
+            old = prev.get(pid)
+            if old is not None and old[0] == b:
+                m = metrics.setdefault(b, [0, 0, 0])
+                m[0] += max(0, cpu - old[1])
+                m[1] += max(0, rchar - old[2])
+                m[2] += max(0, wchar - old[3])
+        prev = {pid: (b, procs[pid][3], procs[pid][4], procs[pid][5]) for pid, b in owner.items()}
+        rates = {}
+        for b, m in metrics.items():
+            cp = m[0] / CLK / STEP * 100.0
+            io = (m[1] + m[2]) / 1024.0 / STEP
+            rates[b] = cp + io / 10.0
+            if cp >= CPU_ON or io >= IO_ON:
+                last[b] = now
+        active = sorted((b for b in last if now - last[b] <= HOLD and b in BINS), key=lambda b: -rates.get(b, 0.0))
+        top = max([rates.get(b, 0.0) for b in active], default=0.0)
+        line = json.dumps({"a": active, "r": round(max(1.0, top), 2)}, separators=(",", ":"))
+        if line != last_line:
+            print(line, flush=True)
+            last_line = line
+    except Exception:
+        pass
+    time.sleep(STEP)
+"""
+  source live = stream("python3 -I -u -c ${sh(livePy)} ${sh(installedBins)}") json
+  let liveAct = live ?? {}
+  let activeBins = liveAct.a ?? []
+  let liveRate = max(1, num(liveAct.r ?? 1))
+  let active = installedRows.filter(a => indexOf(activeBins, a.bin) >= 0).map(a => merge(a, {
+    state: "run", t: clockNow, tps: liveRate, tps_t: clockNow
+  }))
+  let activeIds = active.map(a => a.id)
+  let activeR = active.map(a => merge(a, {liveTps: clockNow - (a.tps_t ?? 0) <= 6 ? max(0, a.tps ?? 0) : 0}))
+  let activeTps = sum(activeR, a => a.liveTps)
   let waitingNow = false
-  let labelRows = installedRows.map(a => a.name + " · installed")
+  let labelRows = installedRows.map(a => a.name + (indexOf(activeIds, a.id) >= 0 ? " · active" : " · installed"))
   let labels = len(labelRows) > 3 ? take(labelRows, 2) + ["+" + str(len(labelRows) - 2) + " more agents"] : labelRows
 
   // Installed coding agents -> named tiles.
@@ -599,7 +733,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     phT = phT + d
 
     let isIdle = len(active) == 0
-    let hunting = len(active) > 0 && !waitingNow && any(tiles, tl => !tl.empty)
+    let hunting = len(active) > 0 && !waitingNow && any(tiles, tl => !tl.empty && indexOf(activeIds, tl.id) >= 0)
 
     if !hunting {
       // Nothing to touch: no tile can stay lit or gripped.
@@ -641,16 +775,24 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
         let rawTurn = (pi / 2 - sAng) - sh
         sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -3 * d, 3 * d)
         let twave = sh - 1.9 + sin(T * 9) * 0.5
+        let spinHx = 282 + cos(T * 2.3) * 11
+        let spinHy = 198 + sin(T * 2.3) * 10
         legs = legs.map(l => merge(l, {
           x: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.x, sx + cos(twave) * l.r * 1.1, min(1, d * 10))
-            : lerp(l.x, lerp(sx, sx + cos(sh + l.ang) * l.r, 0.62) - sin(sAng) * 14, min(1, d * 9)),
+            : (isIdle && l.id == 0 && len(installedRows) > 0
+                ? lerp(l.x, spinHx, min(1, d * 12))
+                : lerp(l.x, lerp(sx, sx + cos(sh + l.ang) * l.r, 0.62) - sin(sAng) * 14, min(1, d * 9))),
           y: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.y, sy + sin(twave) * l.r * 1.1 - 12, min(1, d * 10))
-            : lerp(l.y, lerp(sy, sy + sin(sh + l.ang) * l.r, 0.62), min(1, d * 9)),
+            : (isIdle && l.id == 0 && len(installedRows) > 0
+                ? lerp(l.y, spinHy, min(1, d * 12))
+                : lerp(l.y, lerp(sy, sy + sin(sh + l.ang) * l.r, 0.62), min(1, d * 9))),
           z: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.z, 42 + sin(T * 10) * 16, min(1, d * 10))
-            : lerp(l.z, 24 + sin(T * 5 + l.i + l.s) * 9, min(1, d * 9)),
+            : (isIdle && l.id == 0 && len(installedRows) > 0
+                ? lerp(l.z, 8 + sin(T * 4.6) * 3, min(1, d * 12))
+                : lerp(l.z, 24 + sin(T * 5 + l.i + l.s) * 9, min(1, d * 9))),
           k: 1, grip: false, free: 0, hit: 0
         }))
         if swT > 5 && !waitingNow && !isIdle {
@@ -784,7 +926,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
             )
         )), legs)
         if phT > 0.5 {
-          let cs = range(len(tiles)).filter(i => !tiles[i].empty && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
+          let cs = range(len(tiles)).filter(i => !tiles[i].empty && indexOf(activeIds, tiles[i].id) >= 0 && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
           if len(cs) > 0 {
             tileIdx = cs[floor(random() * len(cs))]
             phase = "wind"
@@ -974,7 +1116,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
             gy = sy
             let oldI = tileIdx
             tiles = tiles.map((tl, i) => i == oldI ? merge(tl, {on: 0}) : tl)
-            let cs = range(len(tiles)).filter(i => !tiles[i].empty && i != oldI && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
+            let cs = range(len(tiles)).filter(i => !tiles[i].empty && indexOf(activeIds, tiles[i].id) >= 0 && i != oldI && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
             if len(cs) > 0 {
               tileIdx = cs[floor(random() * len(cs))]
               phase = "wind"
@@ -1038,7 +1180,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
         let tpit = atan2(my / ml, sqrt(mx * mx + mz * mz) / ml)
         gPitch = gPitch + (tpit - gPitch) * min(1, d * 1.2)
       } else if len(active) == 0 && len(gAllTg) == 0 {
-        gYaw = gYaw + gSpin * d
+        gYaw = gYaw + (0.48 + gSpin) * d
         gSpin = gSpin * pow(0.45, d)
         if abs(gSpin) < 0.05 { gSpin = 0 }
       }
@@ -1088,13 +1230,21 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
           gSpin = gSwDir * (3.5 + random() * 2.5)
         }
         let waveA = gSH - 1.9 + sin(T * 8) * 0.5
+        let handA = -0.62 + sin(T * 2.2) * 0.32
+        let handR = RAD * (0.67 + 0.05 * sin(T * 4.4))
+        let spinHx = CX + cos(handA) * handR
+        let spinHy = CY + sin(handA) * handR
         gLegs = gLegs.map(l => merge(l, {
           x: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.x, gSX + cos(waveA) * l.r * 1.1, min(1, d * 10))
-            : lerp(l.x, lerp(gSX, gSX + cos(gSH + l.ang) * l.r, 0.55) + sin(T * 6 + l.i * 2 + l.s) * 5, min(1, d * 10)),
+            : (idleSwing && l.id == 0
+                ? lerp(l.x, spinHx, min(1, d * 12))
+                : lerp(l.x, lerp(gSX, gSX + cos(gSH + l.ang) * l.r, 0.55) + sin(T * 6 + l.i * 2 + l.s) * 5, min(1, d * 10))),
           y: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.y, gSY + sin(waveA) * l.r * 1.1 - 10, min(1, d * 10))
-            : lerp(l.y, lerp(gSY, gSY + sin(gSH + l.ang) * l.r, 0.55) + cos(T * 6 + l.i * 2 + l.s) * 5, min(1, d * 10)),
+            : (idleSwing && l.id == 0
+                ? lerp(l.y, spinHy, min(1, d * 12))
+                : lerp(l.y, lerp(gSY, gSY + sin(gSH + l.ang) * l.r, 0.55) + cos(T * 6 + l.i * 2 + l.s) * 5, min(1, d * 10))),
           k: 1, grip: ""
         }))
         if gSwT > 5 && !waitingNow && len(active) > 0 {
@@ -1310,7 +1460,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
                 if !tl.empty && tl.y > -60 && tl.y < 510 {
                   let jx = sin(T * 60) * tl.jolt * 4 * (tl.x < 180 ? 1 : -1)
                   let tx = tl.x + jx
-                  let tc = tl.failed ? red : (len(active) > 0 ? tl.col : muted)
+                  let tc = tl.failed ? red : (indexOf(activeIds, tl.id) >= 0 ? tl.col : muted)
                   let fl = tl.failed ? (0.35 + 0.35 * abs(sin(T * 20)) + failFlash * 0.3) : failFlash * 0.25
                   let ta = 0.06 + tl.glow * 0.38 + fl * 0.14
                   let ts = 0.45 + tl.glow * 0.55 + fl * 0.4
@@ -1429,7 +1579,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
           // Installed coding agents orbit the globe quietly as icon nodes.
           if len(gProj) > 0 {
             for a in gOrbitPos {
-              let orbitBusy = len(active) > 0
+              let orbitBusy = indexOf(activeIds, a.id) >= 0
               let acol = orbitBusy ? (a.failed ? red : a.col) : foreground
               let pulse = orbitBusy ? 0.14 + 0.08 * sin(T * 4 + num(a.id, 0)) : 0.04
               circle(a.ox, a.oy, 9, fill: alpha(acol, pulse), stroke: alpha(acol, orbitBusy ? 0.85 : 0.3), width: 1.2)
