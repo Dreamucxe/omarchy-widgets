@@ -7,7 +7,7 @@ widget "File Spider" {
   background: transparent
   fps: modes.saver ? 15 : (len(active) > 0 ? 60 : 30)
 
-  meta { owl: 21; description: "Neon spider over a folder globe with installed coding agents. It hunts while a CLI session is active and swings idle from the top otherwise. Tap Globe/Tiles, set a folder, or tap ↻."; version: "5.4"; license: "MIT"; category: "productivity" }
+  meta { owl: 21; description: "Neon spider over a folder globe and folder/command tiles. Installed agents orbit quietly; an active CLI wakes the spider to hunt commands, idle it hangs and spins. Tap Globe/Tiles."; version: "5.5"; license: "MIT"; category: "productivity" }
 
   requires { pacman: ["python"] }
 
@@ -252,7 +252,6 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     key: a.key ?? "",
     col: AGENT_COLS[i % 6]
   }))
-  let installedKey = join(installedRows.map(a => a.cli + ":" + a.key), "|")
   let installedBins = join(installedRows.filter(a => a.bin != "").map(a => a.bin), " ")
 
   // Self-contained live activity probe: samples CPU and I/O of processes
@@ -270,7 +269,9 @@ CLK = os.sysconf("SC_CLK_TCK")
 HOLD = 9.0
 CPU_ON = 15.0
 IO_ON = 3.0
-STEP = 1.0
+STEP = 0.75
+HOLD_CMD = 20.0
+WRAPPERS = {"bash", "sh", "zsh", "fish", "dash", "ash"}
 
 
 def scan():
@@ -290,6 +291,7 @@ def scan():
                 continue
             ppid = int(rest[1])
             cpu = int(rest[11]) + int(rest[12])
+            start = rest[19]
             rchar = wchar = 0
             try:
                 lines = open(d + "/io", encoding="utf-8", errors="replace").read().splitlines()
@@ -300,7 +302,7 @@ def scan():
                         wchar = int(row[7:])
             except Exception:
                 pass
-            procs[pid] = (ppid, comm, argv, cpu, rchar, wchar)
+            procs[pid] = (ppid, comm, argv, cpu, rchar, wchar, start)
         except Exception:
             continue
     return procs
@@ -334,7 +336,9 @@ def owners(procs):
             roots.append((pid, sorted(ts)[0]))
     roots.sort()
     owner = {}
+    rootpids = set()
     for pid, b in roots:
+        rootpids.add(pid)
         stack = [pid]
         while stack:
             p = stack.pop()
@@ -342,20 +346,23 @@ def owners(procs):
                 continue
             owner[p] = b
             stack.extend(children.get(p, []))
-    return owner
+    return owner, rootpids
 
 
 last = {}
 prev = {}
+seen_cmd = set()
+cmd_list = []
+cmd_last_id = int(time.time() * 1000)
 last_line = ""
 while True:
     try:
         procs = scan()
-        owner = owners(procs)
+        owner, rootpids = owners(procs)
         now = time.monotonic()
         metrics = {}
         for pid, b in owner.items():
-            _, _, _, cpu, rchar, wchar = procs[pid]
+            _, _, _, cpu, rchar, wchar, _ = procs[pid]
             old = prev.get(pid)
             if old is not None and old[0] == b:
                 m = metrics.setdefault(b, [0, 0, 0])
@@ -371,8 +378,27 @@ while True:
             if cp >= CPU_ON or io >= IO_ON:
                 last[b] = now
         active = sorted((b for b in last if now - last[b] <= HOLD and b in BINS), key=lambda b: -rates.get(b, 0.0))
+        cur_keys = set()
+        for pid, b in owner.items():
+            if b not in active or pid in rootpids:
+                continue
+            q = procs[pid]
+            if tokens(q[1], q[2]):
+                continue
+            key = (pid, q[6])
+            cur_keys.add(key)
+            if key in seen_cmd or q[1] in WRAPPERS or q[1] in BINS:
+                continue
+            seen_cmd.add(key)
+            name = "".join(c if 32 <= ord(c) < 127 else " " for c in q[1]).strip()[:24]
+            if not name:
+                continue
+            cmd_last_id = max(cmd_last_id + 1, int(time.time() * 1000))
+            cmd_list.append((cmd_last_id, name, now))
+        seen_cmd.intersection_update(cur_keys)
+        cmd_list = [x for x in cmd_list if now - x[2] <= HOLD_CMD][-8:] if active else []
         top = max([rates.get(b, 0.0) for b in active], default=0.0)
-        line = json.dumps({"a": active, "r": round(max(1.0, top), 2)}, separators=(",", ":"))
+        line = json.dumps({"a": active, "r": round(max(1.0, top), 2), "c": [{"i": i, "n": n} for i, n, _ in cmd_list]}, separators=(",", ":"))
         if line != last_line:
             print(line, flush=True)
             last_line = line
@@ -393,16 +419,6 @@ while True:
   let waitingNow = false
   let labelRows = installedRows.map(a => a.name + (indexOf(activeIds, a.id) >= 0 ? " · active" : " · installed"))
   let labels = len(labelRows) > 3 ? take(labelRows, 2) + ["+" + str(len(labelRows) - 2) + " more agents"] : labelRows
-
-  // Installed coding agents -> named tiles.
-  let evNamed = installedRows.map(a => ({
-    id: a.id,
-    a: len(a.name) > 12 ? sub(a.name, 0, 11) + "…" : a.name,
-    f: len(a.bin != "" ? a.bin : (a.desc != "" ? a.desc : "installed")) > 14 ? sub(a.bin != "" ? a.bin : (a.desc != "" ? a.desc : "installed"), 0, 13) + "…" : (a.bin != "" ? a.bin : (a.desc != "" ? a.desc : "installed")),
-    col: a.col,
-    failed: false,
-    key: a.key
-  }))
 
   // Static geometry from the preview: 14 scrolling tiles and 8 legs.
   let LEGDEF = flatten([-1, 1].map(s => range(4).map(i => ({s: s, i: i, grp: (i + (s > 0 ? 1 : 0)) % 2, ang: s * [0.5, 1.15, 1.95, 2.65][i]}))))
@@ -443,6 +459,30 @@ while True:
   }))
   let emptyGlobeMsg = len(mapNodes) > 0 ? "" : (folderPath == "" ? "Set a folder above" : (build == null ? "Building the globe…" : (build.ok != true ? "Could not read that folder" : (mapMsg != "" ? mapMsg : "No files in that folder"))))
 
+  // Folder files/folders become the scrolling tiles; recent commands observed
+  // under active coding agents are added as bright command tiles. Installed
+  // agents themselves only orbit the globe and sit in the footer.
+  let KIND_COLS = {folder: "#8f9bff", code: "#5ad7f2", note: "#ff5fc8", image: "#8fe0cf", config: "#f5c451", other: "#9aa7b8"}
+  let folderTiles = mapNodes.filter(n => (n.id ?? "") != "f:<root>").map((n, i) => ({
+    id: 1000 + i,
+    a: [ (n.name ?? "") + ((n.kind ?? "other") == "folder" ? "/" : "") ].map(s => len(s) > 12 ? sub(s, 0, 11) + "…" : s)[0],
+    f: n.kind ?? "other",
+    col: KIND_COLS[n.kind ?? "other"] ?? KIND_COLS.other,
+    failed: false,
+    key: n.id ?? ""
+  }))
+  let cmdRaw = liveAct.c ?? []
+  let cmdTiles = cmdRaw.map(c => ({
+    id: 500000 + num(c.i ?? 0),
+    a: [ "$ " + (c.n ?? "cmd") ].map(s => len(s) > 12 ? sub(s, 0, 11) + "…" : s)[0],
+    f: "command",
+    col: "#f5c451",
+    failed: false,
+    key: "cmd:" + str(c.i ?? 0)
+  }))
+  let evNamed = folderTiles
+  let tileActiveIds = cmdTiles.map(c => c.id)
+
   // Installed agents orbit the globe quietly as nodes.
   let gActs = installedRows.map(a => ({
     id: a.id,
@@ -468,6 +508,7 @@ while True:
   state sKey = "__unset__"
   state tiles = []
   state tilePending = []
+  state cmdSeen = 0
   state tileCycle = 0
   state sx = 180
   state sy = 250
@@ -532,7 +573,7 @@ while True:
   state gSwKick = false
   state gSwDone = false
 
-  let emptyMsg = view == "tiles" ? (len(installedRows) == 0 ? "No agents installed" : "") : emptyGlobeMsg
+  let emptyMsg = emptyGlobeMsg
   let gProj1 = mapSphere.map(n => merge(n, {rx: n.vx * cos(gYaw) + n.vz * sin(gYaw), rz1: -n.vx * sin(gYaw) + n.vz * cos(gYaw)}))
   let gProj2 = gProj1.map(n => merge(n, {ry: n.vy * cos(gPitch) - n.rz1 * sin(gPitch), rz: n.vy * sin(gPitch) + n.rz1 * cos(gPitch)}))
   let gProj = gProj2.map(n => merge(n, {sc: 1 + n.rz * 0.1})).map(n => merge(n, {px: CX + n.rx * RAD * n.sc, py: CY - n.ry * RAD * n.sc}))
@@ -585,8 +626,8 @@ while True:
     let d = min(0.04, dt)
     T = T + d
 
-    // Tiles fade out when no agent is installed; failures flash red and recoil.
-    tileFade = tileFade + ((len(installedRows) > 0 ? 1 : 0) - tileFade) * min(1, d * 3)
+    // Tiles fade out when the folder has no nodes; failures flash red and recoil.
+    tileFade = tileFade + ((len(evNamed) > 0 ? 1 : 0) - tileFade) * min(1, d * 3)
     failFlash = max(0, failFlash - d * 1.6)
     rec = max(0, rec - d * 2.8)
 
@@ -607,11 +648,11 @@ while True:
       if view == "tiles" {
         sKey = "__reload__"
         tilePending = []
-        tileFade = len(installedRows) > 0 ? 1 : 0
+        tileFade = len(evNamed) > 0 ? 1 : 0
         swingOn = false
         phase = "roam"
         tileIdx = -1
-        if len(installedRows) == 0 { tiles = [] }
+        if len(evNamed) == 0 { tiles = [] }
       } else {
         gSwingOn = false
         gRest = 0.8
@@ -645,33 +686,35 @@ while True:
 
     if !simInit { simInit = true }
 
-    // Installed-agent list changes reset the tiles; with no agents they fade out.
-    if view == "tiles" && simInit && sKey != installedKey {
-      sKey = installedKey
+    // Folder map changes reset the tiles; with no files they fade out.
+    if view == "tiles" && simInit && sKey != mapKey {
+      sKey = mapKey
       tilePending = []
       tileIdx = -1
       phase = "roam"
       phT = 0
       strikes = 0
       swingOn = false
-      if len(installedRows) == 0 {
-        tiles = tiles.map(tl => merge(tl, {on: 0}))
+      if len(evNamed) == 0 {
+        tiles = []
         gx = sx
         gy = sy
         rest = 0.2
         bz = 34
+        tileFade = 0
       } else {
         gx = 180
         gy = 250
         rest = 0
         let n = min(14, len(evNamed))
-        let recent = len(evNamed) > 0 ? drop(evNamed, len(evNamed) - n) : []
-        tileCycle = n
+        let initList = take(evNamed, n)
+        tileCycle = n % len(evNamed)
+        tileFade = 1
         let initSlots = SLOTDEF.map(q => {
           i: q.i,
           left: q.left,
           row: q.row,
-          src: q.i < n ? recent[q.i] : null
+          src: q.i < n ? initList[q.i] : null
         })
         tiles = initSlots.map(q => {
           x: q.left ? 6 : 250,
@@ -688,10 +731,48 @@ while True:
       }
     }
 
-    // Scroll real activity tiles upward. Glow rises to the tile's on state,
+    // Queue newly observed agent commands as command tiles.
+    let newCmds = cmdRaw.filter(c => num(c.i ?? 0) > cmdSeen)
+    if view == "tiles" && simInit && len(newCmds) > 0 {
+      tilePending = tilePending + newCmds.map(c => ({
+        id: 500000 + num(c.i ?? 0),
+        a: [ "$ " + (c.n ?? "cmd") ].map(s => len(s) > 12 ? sub(s, 0, 11) + "…" : s)[0],
+        f: "command",
+        col: "#f5c451",
+        failed: false,
+        key: "cmd:" + str(c.i ?? 0)
+      }))
+      if len(tilePending) > 24 {
+        tilePending = drop(tilePending, len(tilePending) - 24)
+      }
+      cmdSeen = max(cmdSeen, num((last(newCmds) ?? {}).i ?? 0))
+    }
+
+    // Command tiles are time-sensitive: drop one into a visible folder-tile
+    // slot right away instead of waiting for a slot to scroll all the way round.
+    if view == "tiles" && len(tilePending) > 0 && len(tiles) > 0 {
+      let slots = range(len(tiles)).filter(i =>
+        !tiles[i].empty && tiles[i].id < 500000 && tiles[i].y > 96 && tiles[i].y < 380 && i != tileIdx
+      )
+      if len(slots) > 0 {
+        let si = slots.sortBy(i => pow(tiles[i].y - 240, 2) + pow(tiles[i].x + 52 - sx, 2))[0]
+        let nt = first(tilePending)
+        tiles = tiles.map((tl, i) => i == si ? merge(tl, {
+          id: nt.id ?? 0,
+          a: nt.a ?? "",
+          f: nt.f ?? "",
+          col: nt.col ?? "#000000",
+          failed: nt.failed == true,
+          on: 0, glow: 0, jolt: 1
+        }) : tl)
+        tilePending = drop(tilePending, 1)
+      }
+    }
+
+    // Scroll folder tiles upward. Glow rises to the tile's on state,
     // jolt decays quickly after a strike. Empty slots recycle too, so new
-    // activity always has somewhere to appear.
-    if view == "tiles" && len(tiles) > 0 && (len(installedRows) > 0 || tileFade > 0.02) {
+    // command tiles always have somewhere to appear.
+    if view == "tiles" && len(tiles) > 0 && (len(evNamed) > 0 || len(tilePending) > 0 || tileFade > 0.02) {
       tiles = tiles.map(tl => merge(tl, {
         y: tl.y - 11 * d,
         glow: tl.glow + (tl.on - tl.glow) * min(1, d * 14),
@@ -727,13 +808,13 @@ while True:
       tiles = tiles.map(tl => tl.empty && tl.y < -70 ? merge(tl, {y: tl.y + 602}) : tl)
     }
 
-    // Pace the spider smoothly; installed agents keep it active.
+    // Pace the spider smoothly; active agents keep it moving.
     let paceTarget = len(active) == 0 ? 0.55 : clamp(0.95 + 0.13 * sqrt(max(0, activeTps)), 0.95, 2.4)
     paceNow = paceNow + (paceTarget - paceNow) * min(1, d * 2.5)
     phT = phT + d
 
     let isIdle = len(active) == 0
-    let hunting = len(active) > 0 && !waitingNow && any(tiles, tl => !tl.empty && indexOf(activeIds, tl.id) >= 0)
+    let hunting = len(active) > 0 && !waitingNow && any(tiles, tl => !tl.empty && indexOf(tileActiveIds, tl.id) >= 0)
 
     if !hunting {
       // Nothing to touch: no tile can stay lit or gripped.
@@ -780,17 +861,17 @@ while True:
         legs = legs.map(l => merge(l, {
           x: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.x, sx + cos(twave) * l.r * 1.1, min(1, d * 10))
-            : (isIdle && l.id == 0 && len(installedRows) > 0
+            : (isIdle && l.id == 0 && len(evNamed) > 0
                 ? lerp(l.x, spinHx, min(1, d * 12))
                 : lerp(l.x, lerp(sx, sx + cos(sh + l.ang) * l.r, 0.62) - sin(sAng) * 14, min(1, d * 9))),
           y: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.y, sy + sin(twave) * l.r * 1.1 - 12, min(1, d * 10))
-            : (isIdle && l.id == 0 && len(installedRows) > 0
+            : (isIdle && l.id == 0 && len(evNamed) > 0
                 ? lerp(l.y, spinHy, min(1, d * 12))
                 : lerp(l.y, lerp(sy, sy + sin(sh + l.ang) * l.r, 0.62), min(1, d * 9))),
           z: waitingNow && l.i == 0 && l.s < 0
             ? lerp(l.z, 42 + sin(T * 10) * 16, min(1, d * 10))
-            : (isIdle && l.id == 0 && len(installedRows) > 0
+            : (isIdle && l.id == 0 && len(evNamed) > 0
                 ? lerp(l.z, 8 + sin(T * 4.6) * 3, min(1, d * 12))
                 : lerp(l.z, 24 + sin(T * 5 + l.i + l.s) * 9, min(1, d * 9))),
           k: 1, grip: false, free: 0, hit: 0
@@ -926,7 +1007,7 @@ while True:
             )
         )), legs)
         if phT > 0.5 {
-          let cs = range(len(tiles)).filter(i => !tiles[i].empty && indexOf(activeIds, tiles[i].id) >= 0 && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
+          let cs = range(len(tiles)).filter(i => !tiles[i].empty && indexOf(tileActiveIds, tiles[i].id) >= 0 && tiles[i].y > 100 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
           if len(cs) > 0 {
             tileIdx = cs[floor(random() * len(cs))]
             phase = "wind"
@@ -1116,7 +1197,7 @@ while True:
             gy = sy
             let oldI = tileIdx
             tiles = tiles.map((tl, i) => i == oldI ? merge(tl, {on: 0}) : tl)
-            let cs = range(len(tiles)).filter(i => !tiles[i].empty && indexOf(activeIds, tiles[i].id) >= 0 && i != oldI && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
+            let cs = range(len(tiles)).filter(i => !tiles[i].empty && indexOf(tileActiveIds, tiles[i].id) >= 0 && i != oldI && tiles[i].y > 100 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
             if len(cs) > 0 {
               tileIdx = cs[floor(random() * len(cs))]
               phase = "wind"
@@ -1453,14 +1534,15 @@ while True:
       scale(zx, zy, 0, 0) {
         if view == "tiles" {
           if emptyMsg == "" {
-          // Installed agent tiles scroll bottom to top.
+          // Folder and command tiles scroll bottom to top.
           if tileFade > 0.02 {
             layer(min(1, tileFade)) {
+              clip(0, 92, 360, 338) {
               for tl in tiles {
                 if !tl.empty && tl.y > -60 && tl.y < 510 {
                   let jx = sin(T * 60) * tl.jolt * 4 * (tl.x < 180 ? 1 : -1)
                   let tx = tl.x + jx
-                  let tc = tl.failed ? red : (indexOf(activeIds, tl.id) >= 0 ? tl.col : muted)
+                  let tc = tl.failed ? red : (indexOf(tileActiveIds, tl.id) >= 0 ? tl.col : muted)
                   let fl = tl.failed ? (0.35 + 0.35 * abs(sin(T * 20)) + failFlash * 0.3) : failFlash * 0.25
                   let ta = 0.06 + tl.glow * 0.38 + fl * 0.14
                   let ts = 0.45 + tl.glow * 0.55 + fl * 0.4
@@ -1473,6 +1555,7 @@ while True:
                     text(tl.f, tx + 8, tl.y + 37, size: 11, font: "mono", color: alpha(foreground, tt), align: "start")
                   }
                 }
+              }
               }
             }
           }
@@ -1676,7 +1759,6 @@ while True:
       }
     }
 
-    if view == "globe" {
     Row {
       gap: 4
       padding: [8, 17, 8, 0]
@@ -1700,7 +1782,6 @@ while True:
         padding: [2, 1]
         onTap: { folder = trim(draft); refresh() }
       }
-    }
     }
 
     if emptyMsg != "" {
