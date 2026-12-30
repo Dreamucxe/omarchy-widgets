@@ -1,0 +1,1347 @@
+widget "File Spider" {
+  page: 2
+  order: 30
+  size: 4x4
+  minSize: 3x3
+  padding: 0
+  background: transparent
+  fps: modes.saver ? 15 : (len(active) > 0 ? 60 : 30)
+
+  meta { owl: 21; description: "Neon spider over coding CLI activity: a 3D folder globe or scrolling tiles for real files, commands and sites. Tap Globe/Tiles; waits hang and failures recoil."; version: "5.0"; license: "MIT"; category: "productivity" }
+
+  source st = file("~/.local/share/owl-spider/state.json") json
+  source modes = android.modes
+  source now = clock every 1s
+
+  let raw = st == null ? {} : st
+  let events = raw.events ?? []
+  let spiders = raw.spiders ?? []
+  let clockNow = now ?? 0
+
+  // A CLI is active only while its session lease is fresh. Expired entries and
+  // idle sessions never produce tiles, even when the last write is long past.
+  let active = spiders.filter(a => (a.state ?? "idle") != "idle" && (a.lease ?? 75) > 0 && clockNow - (a.t ?? 0) <= (a.lease ?? 75))
+  let activeKey = join(active.map(a => (a.cli ?? "") + ":" + (a.session ?? "")), "|")
+  let activeR = active.map(a => merge(a, {liveTps: clockNow - (a.tps_t ?? 0) <= 4 ? max(0, a.tps ?? 0) : 0}))
+  let activeTps = sum(activeR, a => a.liveTps)
+  let waitingNow = any(active, a => (a.state ?? "") == "waiting")
+  let labels = activeR.map(a => (a.cli ?? "cli") + " · " + (len(a.session ?? "") > 18 ? sub(a.session ?? "", 0, 18) + "…" : (a.session ?? "")) + " · " + ((a.state ?? "") == "waiting" ? "waiting · permission" : str(round(a.liveTps, 0)) + " tps"))
+
+  // Real activity -> named tile. No generic "Run shell" labels: runs show the
+  // command or process that triggered them, web actions show the site, and
+  // file actions show the file that was read, edited or written.
+  let ACTION_COLOR = {read: "#5ad7f2", edit: "#ff5fc8", run: "#f5c451", web: "#8f9bff", search: "#8f9bff", write: "#ff5fc8"}
+  let ACTIONS = ["read", "edit", "run", "web", "search", "write"]
+  let GENERIC_PROC = ["", "shell", "process", "command", "activity", "unknown"]
+  let evBase = events.filter(e =>
+    contains(ACTIONS, e.action ?? "") &&
+    (!contains(["read", "edit", "write"], e.action ?? "") || ((e.target ?? "") != "" || (e.detail ?? "") != "")) &&
+    clockNow - (e.t ?? 0) <= 300 &&
+    any(active, a => (a.cli ?? "") == (e.cli ?? "") && (a.session ?? "") == (e.session ?? ""))
+  ).map(e => {
+    id: e.id ?? 0,
+    action: e.action ?? "",
+    col: ACTION_COLOR[e.action ?? ""] ?? "#8f9bff",
+    target: e.target ?? "",
+    detail: e.detail ?? "",
+    cat: e.cat ?? "",
+    cli: e.cli ?? "",
+    failed: e.failed == true
+  })
+  let evRaw = evBase.map(x => merge(x, {
+    raw: x.action == "run"
+      ? (x.detail != "" ? x.detail : x.cat)
+      : (x.action == "web" || x.action == "search"
+        ? (x.target != "" ? x.target : x.detail)
+        : (x.target != "" ? (last(split(x.target, "/")) ?? x.detail) : x.detail))
+  }))
+  let evNamed = evRaw.map(x => {
+    a: x.action == "run"
+      ? (contains(GENERIC_PROC, lower(x.raw)) ? "process" : "$ " + x.raw)
+      : ((x.action == "web" || x.action == "search")
+        ? (lower(x.cat) == "search" ? "search" : "visit")
+        : lower(x.action)),
+    f: x.action == "run"
+      ? (contains(GENERIC_PROC, lower(x.raw)) ? (x.cli != "" ? x.cli : "process") : (x.cli != "" ? x.cli : "cli"))
+      : trim(x.raw),
+    id: x.id,
+    col: x.failed ? red : x.col,
+    failed: x.failed
+  }).filter(x => x.f != "").map(x => merge(x, {
+    a: len(x.a) > 12 ? sub(x.a, 0, 11) + "…" : x.a,
+    f: len(x.f) > 14 ? sub(x.f, 0, 13) + "…" : x.f
+  }))
+
+  // Static geometry from the preview: 14 scrolling tiles and 8 legs.
+  let LEGDEF = flatten([-1, 1].map(s => range(4).map(i => ({s: s, i: i, grp: (i + (s > 0 ? 1 : 0)) % 2, ang: s * [0.5, 1.15, 1.95, 2.65][i]}))))
+  let SLOTDEF = range(14).map(i => ({i: i, left: i % 2 == 0, row: floor(i / 2)}))
+  let smooth = v => v * v * (3 - 2 * v)
+
+  // Globe data: the CLI's current folder map (files, folders, links), with
+  // ignored build/dependency folders and secret files filtered defensively.
+  let CX = 180
+  let CY = 245
+  let RAD = 158
+  let BAD_PATH = "(^|/)(node_modules|\\.git|\\.hg|\\.svn|build|dist|out|target|\\.next|\\.nuxt|\\.cache|\\.gradle|\\.venv|venv|vendor|__pycache__)(/|$)"
+  let SECRET_PATH = "(^|/)(\\.env($|\\.)|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials|secrets|auth_info)"
+  let mapRaw = raw.map ?? {}
+  let mapNodes = (mapRaw.nodes ?? []).filter(n =>
+    match(lower(n.rel ?? ""), BAD_PATH) == null &&
+    match(lower(n.name ?? ""), SECRET_PATH) == null
+  )
+  let mapKey = (mapRaw.folder ?? "") + "|" + str(mapRaw.built ?? 0) + "|" + str(len(mapNodes)) + "|" + (len(mapNodes) > 0 ? ((mapNodes[0].id ?? "") + ":" + (last(mapNodes).id ?? "")) : "")
+  let mapIds = mapNodes.map(n => n.id ?? "")
+  let mapEdges = (mapRaw.edges ?? []).filter(e => indexOf(mapIds, e.a ?? "") >= 0 && indexOf(mapIds, e.b ?? "") >= 0).map(e => ({
+    a: indexOf(mapIds, e.a ?? ""),
+    b: indexOf(mapIds, e.b ?? ""),
+    w: e.w ?? 0.3
+  }))
+  let mapY = range(len(mapNodes)).map(i => 1 - 2 * (i + 0.5) / max(1, len(mapNodes)))
+  let mapR = mapY.map(y => sqrt(max(0, 1 - y * y)))
+  let mapSphere = mapNodes.map((n, i) => ({
+    idx: i,
+    id: n.id ?? "",
+    rel: n.rel ?? "",
+    name: n.name ?? "",
+    kind: (n.kind ?? "") == "folder" ? "dir" : ((n.kind ?? "") == "image" ? "img" : ((n.kind ?? "") == "note" ? "note" : ((n.kind ?? "") == "code" ? "code" : "conf"))),
+    vx: cos(i * 2.39996) * mapR[i],
+    vy: mapY[i],
+    vz: sin(i * 2.39996) * mapR[i]
+  }))
+
+  // Active actions for the globe: concrete real activity only (never
+  // thinking), from live sessions, recent or still the latest concrete event.
+  let concreteSafe = events.filter(e =>
+    contains(ACTIONS, e.action ?? "") &&
+    any(active, a => (a.cli ?? "") == (e.cli ?? "") && (a.session ?? "") == (e.session ?? "")) &&
+    (!contains(["read", "edit", "write"], e.action ?? "") || ((e.target ?? "") != "" || (e.detail ?? "") != "")) &&
+    match(lower(e.target ?? ""), SECRET_PATH) == null &&
+    (!contains(["read", "edit", "write"], e.action ?? "") || (match(lower(e.target ?? ""), BAD_PATH) == null && match(lower(e.detail ?? ""), BAD_PATH) == null))
+  )
+  let gRecent = concreteSafe.filter(e => clockNow - (e.t ?? 0) <= 5)
+  let gRecentTail = len(gRecent) > 8 ? drop(gRecent, len(gRecent) - 8) : gRecent
+  let gLatestEvents = active.map(a => last(events.filter(e => (e.cli ?? "") == (a.cli ?? "") && (e.session ?? "") == (a.session ?? ""))) ?? {}).filter(e => contains(ACTIONS, e.action ?? ""))
+  let gActSrc = gRecentTail + gLatestEvents.filter(e => !any(gRecentTail, r => (r.id ?? -1) == (e.id ?? -2)))
+  let gActs0 = gActSrc.map(e => ({
+    id: e.id ?? 0,
+    action: e.action ?? "",
+    target: e.target ?? "",
+    detail: e.detail ?? "",
+    cat: e.cat ?? "",
+    cli: e.cli ?? "",
+    failed: e.failed == true,
+    fileRel: contains(["read", "edit", "write"], e.action ?? "") ? (e.target ?? "") : "",
+    raw: (e.action ?? "") == "run"
+      ? ((e.detail ?? "") != "" && (e.detail ?? "") != "process" && (e.detail ?? "") != "shell" ? (e.detail ?? "") : ((e.cat ?? "") != "" && (e.cat ?? "") != "shell" ? (e.cat ?? "") : ((e.detail ?? "") != "" ? (e.detail ?? "") : "process")))
+      : (contains(["web", "search"], e.action ?? "")
+        ? ((e.target ?? "") != "" ? lower(e.target ?? "") : ((e.detail ?? "") != "" ? (e.detail ?? "") : "web"))
+        : ((e.target ?? "") != "" ? (last(split(e.target ?? "", "/")) ?? (e.detail ?? "")) : ((e.detail ?? "") != "" ? (e.detail ?? "") : (e.action ?? "")))),
+    col: e.failed == true ? red : (ACTION_COLOR[e.action ?? ""] ?? "#8f9bff")
+  }))
+  let gActs = gActs0.map(a => merge(a, {
+    label: len(a.raw) > 18 ? sub(a.raw, 0, 17) + "…" : a.raw,
+    prefix: a.action == "run" ? "$" : (contains(["web", "search"], a.action) ? "@" : "")
+  }))
+  let G_LEGDEF = flatten([-1, 1].map(s => range(4).map(i => ({id: (s < 0 ? 0 : 4) + i, s: s, i: i, grp: (i + (s > 0 ? 1 : 0)) % 2, ang: s * [0.5, 1.15, 1.95, 2.65][i]}))))
+
+  // Simulation in the 360x500 preview space. The Canvas scales the whole scene
+  // to the tile's real size.
+  state T = 0
+  state simInit = false
+  state sKey = "__unset__"
+  state evSeen = 0
+  state tiles = []
+  state tilePending = []
+  state sx = 180
+  state sy = 250
+  state sh = -pi / 2
+  state bz = 34
+  state phase = "roam"
+  state phT = 0
+  state strikes = 0
+  state tileIdx = -1
+  state gx = 180
+  state gy = 250
+  state rest = 0
+  state swingOn = false
+  state swAx = 180
+  state swX0 = 180
+  state swY0 = 250
+  state swLen = 250
+  state swAmp = 0.35
+  state swT = 0
+  state ox = 180
+  state oy = 250
+  state hDur = 0.5
+  state legs = []
+  state legInit = false
+  state paceNow = 0.55
+  state zLift = 34
+  state pose = []
+  state bodyPts = []
+  state ringPt = {x: 0, y: 0}
+  state view = "globe" persist
+  state viewSeen = "__unset__"
+  state tileFade = 1
+  state failSeen = "__unset__"
+  state failFlash = 0
+  state rec = 0
+  state recAng = -pi / 2
+  state bodyX = 180
+  state bodyY = 250
+  state gKey = "__unset__"
+  state gNodes = []
+  state gGlow = []
+  state gLegs = []
+  state gLegInit = false
+  state gYaw = 0
+  state gPitch = 0
+  state gSpin = 0
+  state gFocusKey = ""
+  state gFocusT = 0
+  state gSX = 180
+  state gSY = 245
+  state gSH = 1.57
+  state gGoalX = 180
+  state gGoalY = 245
+  state gRest = 1.2
+  state gSwingOn = false
+  state gSwAx = 180
+  state gSwX0 = 180
+  state gSwY0 = 245
+  state gSwLen = 210
+  state gSwAmp = 0.35
+  state gSwT = 0
+  state gSwDir = 1
+  state gSwKick = false
+  state gSwDone = false
+
+  let gProj1 = gNodes.map(n => merge(n, {rx: n.vx * cos(gYaw) + n.vz * sin(gYaw), rz1: -n.vx * sin(gYaw) + n.vz * cos(gYaw)}))
+  let gProj2 = gProj1.map(n => merge(n, {ry: n.vy * cos(gPitch) - n.rz1 * sin(gPitch), rz: n.vy * sin(gPitch) + n.rz1 * cos(gPitch)}))
+  let gProj = gProj2.map(n => merge(n, {sc: 1 + n.rz * 0.1})).map(n => merge(n, {px: CX + n.rx * RAD * n.sc, py: CY - n.ry * RAD * n.sc}))
+  let gOrder = gProj.sortBy(n => n.rz)
+  let gNodeOnNow = gNodes.map(n => any(gActs, a => a.fileRel == n.rel && a.fileRel != "") ? 1 : 0)
+  let gFileTg0 = gActs.filter(a => a.fileRel != "" && any(gNodes, n => n.rel == a.fileRel))
+  let gFileTg = gFileTg0.map(a => merge(a, {key: "n:" + a.fileRel, p: find(gProj, n => n.rel == a.fileRel) ?? {px: CX, py: CY, rz: 1, vx: 0, vy: 0, vz: 1}}))
+  let gFileT = gFileTg.map(x => ({
+    key: x.key, x: x.p.px, y: x.p.py, rz: x.p.rz,
+    tx: x.p.vx, ty: x.p.vy, tz: x.p.vz,
+    col: x.col, failed: x.failed, action: x.action, kind: "file"
+  }))
+  // Commands, websites, processes and off-map files orbit the globe on a
+  // slightly larger 3D shell so a leg can spin the globe and bring an active
+  // one to the front/centre instead of dragging the spider body to the edge.
+  let gOrbitActs = gActs.filter(a => a.fileRel == "" || !any(gNodes, n => n.rel == a.fileRel))
+  let gOrbH1 = range(len(gOrbitActs)).map(i => hash(num(gOrbitActs[i].id, 0), 7))
+  let gOrbH2 = range(len(gOrbitActs)).map(i => hash(num(gOrbitActs[i].id, 0), 13))
+  let gOrbAng = gOrbH1.map((h, i) => h * 2 * pi + i * 0.8 + T * 0.16)
+  let gOrbY = gOrbH2.map(h => (h * 2 - 1) * 0.62)
+  let gOrbRing = gOrbY.map(y => sqrt(max(0, 1 - y * y)) * 1.1)
+  let gOrbV = gOrbAng.map((a, i) => ({tx: cos(a) * gOrbRing[i], ty: gOrbY[i], tz: sin(a) * gOrbRing[i]}))
+  let gOrbP1 = gOrbV.map(n => merge(n, {rx: n.tx * cos(gYaw) + n.tz * sin(gYaw), rz1: -n.tx * sin(gYaw) + n.tz * cos(gYaw)}))
+  let gOrbP2 = gOrbP1.map(n => merge(n, {ry: n.ty * cos(gPitch) - n.rz1 * sin(gPitch), rz: n.ty * sin(gPitch) + n.rz1 * cos(gPitch)}))
+  let gOrbP3 = gOrbP2.map(n => merge(n, {sc: 1 + n.rz * 0.1})).map(n => merge(n, {px: CX + n.rx * RAD * n.sc, py: CY - n.ry * RAD * n.sc}))
+  let gOrbitPos = gOrbitActs.map((a, i) => merge(a, {
+    key: "a:" + str(a.id),
+    ox: gOrbP3[i].px, oy: gOrbP3[i].py, orz: gOrbP3[i].rz,
+    otx: gOrbP3[i].tx, oty: gOrbP3[i].ty, otz: gOrbP3[i].tz
+  }))
+  let gOrbT = gOrbitPos.map(x => ({
+    key: x.key, x: x.ox, y: x.oy, rz: x.orz,
+    tx: x.otx, ty: x.oty, tz: x.otz,
+    col: x.col, failed: x.failed, action: x.action, kind: "orbit"
+  }))
+  let gAllTg = gFileT + gOrbT
+  let gNearT = gAllTg.filter(t => t.rz > 0.25 && pow(t.x - CX, 2) + pow(t.y - CY, 2) <= 82 * 82)
+  let gFarT = gAllTg.filter(t => !any(gNearT, n => n.key == t.key))
+  let gFocusTg = gFocusKey != "" ? (find(gAllTg, t => t.key == gFocusKey) ?? null) : null
+  let gFocusFar = gFocusTg != null && !any(gNearT, t => t.key == gFocusKey)
+  let gTurnAng = gFocusTg != null ? atan2(gFocusTg.y - CY, gFocusTg.x - CX) + 0.55 + sin(T * 9) * 0.08 : 0
+  let gTurnX = CX + cos(gTurnAng) * RAD * 0.94
+  let gTurnY = CY + sin(gTurnAng) * RAD * 0.94
+  let gTurnT = gFocusFar && !waitingNow && gFocusTg != null ? [{
+    key: "turn", x: gTurnX, y: gTurnY, col: gFocusTg.col, failed: false, action: "turn", kind: "turn"
+  }] : []
+  let gTargets = waitingNow ? [] : (gNearT + gTurnT)
+
+  every frame {
+    let d = min(0.04, dt)
+    T = T + d
+
+    // Tiles fade out when no CLI is active; failures flash red and recoil.
+    tileFade = tileFade + ((len(active) > 0 ? 1 : 0) - tileFade) * min(1, d * 3)
+    failFlash = max(0, failFlash - d * 1.6)
+    rec = max(0, rec - d * 2.8)
+
+    let failActs = gActs.filter(a => a.failed)
+    let failKey = join(failActs.map(a => str(a.id)), ",") + "|" + join(active.filter(a => a.failed == true).map(a => (a.cli ?? "") + ":" + (a.session ?? "")), "|")
+    if failKey != failSeen {
+      failSeen = failKey
+      if len(failActs) > 0 || any(active, a => a.failed == true) {
+        failFlash = 1
+        rec = 1
+        recAng = view == "globe" ? gSH : sh
+        tiles = tiles.map(tl => any(failActs, a => a.id == tl.id) ? merge(tl, {jolt: 1, failed: true}) : tl)
+      }
+    }
+
+    if view != viewSeen {
+      viewSeen = view
+      if view == "tiles" {
+        sKey = "__reload__"
+        tilePending = []
+        tileFade = len(active) > 0 ? 1 : 0
+        swingOn = false
+        phase = "roam"
+        tileIdx = -1
+        if len(active) == 0 { tiles = [] }
+      } else {
+        gSwingOn = false
+        gRest = 0.8
+        gLegs = gLegs.map(l => merge(l, {grip: "", k: 1}))
+      }
+    }
+
+    if view == "globe" && gKey != mapKey {
+      gKey = mapKey
+      gNodes = mapSphere
+      gGlow = range(len(mapSphere)).map(i => 0)
+    }
+
+    if !legInit {
+      legInit = true
+      let fresh = LEGDEF.map(q => {
+        s: q.s, i: q.i, grp: q.grp, ang: q.ang,
+        r: 70 + random() * 28,
+        len: 132 + random() * 28,
+        lim: 18 + random() * 18,
+        x: 0, y: 0, z: 0,
+        sx: 0, sy: 0, sz: 0,
+        tx: 0, ty: 0,
+        k: 1, d: 0.14,
+        free: 0, hit: 0, grip: false
+      })
+      legs = fresh.map(l => merge(l, {
+        x: sx + cos(sh + l.ang) * l.r,
+        y: sy + sin(sh + l.ang) * l.r
+      }))
+    }
+
+    let maxEv = len(events) > 0 ? (last(events).id ?? 0) : 0
+    if !simInit && st != null {
+      simInit = true
+      evSeen = maxEv
+    }
+    if maxEv < evSeen {
+      evSeen = maxEv
+      sKey = "__reload__"
+    }
+
+    // A changed active-session set (including going idle) resets the scene:
+    // old tiles never linger after a CLI stops; while idle they fade out.
+    if view == "tiles" && st != null && simInit && sKey != activeKey {
+      sKey = activeKey
+      tilePending = []
+      evSeen = maxEv
+      tileIdx = -1
+      phase = "roam"
+      phT = 0
+      strikes = 0
+      swingOn = false
+      if len(active) == 0 {
+        tiles = tiles.map(tl => merge(tl, {on: 0}))
+        gx = sx
+        gy = sy
+        rest = 0.2
+        bz = 34
+      } else {
+        gx = 180
+        gy = 250
+        rest = 0
+        let n = min(14, len(evNamed))
+        let recent = len(evNamed) > 0 ? drop(evNamed, len(evNamed) - n) : []
+        let initSlots = SLOTDEF.map(q => {
+          i: q.i,
+          left: q.left,
+          row: q.row,
+          src: q.i < n ? recent[q.i] : null
+        })
+        tiles = initSlots.map(q => {
+          x: q.left ? 6 : 250,
+          y: q.left ? 20 + q.row * 86 : 62 + q.row * 86,
+          w: 104, h: 54,
+          empty: q.src == null,
+          id: q.src != null ? (q.src.id ?? 0) : 0,
+          a: q.src != null ? (q.src.a ?? "") : "",
+          f: q.src != null ? (q.src.f ?? "") : "",
+          col: q.src != null ? (q.src.col ?? "#000000") : "#000000",
+          failed: q.src != null ? (q.src.failed == true) : false,
+          on: 0, glow: 0, jolt: 0
+        })
+      }
+    } else if view == "tiles" && st != null && simInit && len(active) > 0 && maxEv > evSeen {
+      let add = evNamed.filter(x => x.id > evSeen)
+      if len(add) > 0 {
+        tilePending = tilePending + add
+        if len(tilePending) > 24 {
+          tilePending = drop(tilePending, len(tilePending) - 24)
+        }
+      }
+      evSeen = maxEv
+    }
+
+    // Scroll real activity tiles upward. Glow rises to the tile's on state,
+    // jolt decays quickly after a strike. Empty slots recycle too, so new
+    // activity always has somewhere to appear.
+    if view == "tiles" && len(tiles) > 0 && (len(active) > 0 || tileFade > 0.02) {
+      tiles = tiles.map(tl => merge(tl, {
+        y: tl.y - 11 * d,
+        glow: tl.glow + (tl.on - tl.glow) * min(1, d * 14),
+        jolt: tl.jolt * pow(0.002, d)
+      }))
+      let gone = range(len(tiles)).filter(i => !tiles[i].empty && tiles[i].y < -70)
+      if len(gone) > 0 {
+        let ri = gone[0]
+        let old = tiles[ri]
+        let hasNext = len(tilePending) > 0
+        let next = hasNext ? first(tilePending) : null
+        if hasNext {
+          tilePending = drop(tilePending, 1)
+        }
+        if tileIdx == ri {
+          tileIdx = -1
+          phase = "roam"
+          phT = 0
+        }
+        tiles = tiles.map((tl, i) => i == ri ? {
+          x: old.x, y: old.y + 602, w: 104, h: 54,
+          empty: !hasNext,
+          id: next != null ? (next.id ?? 0) : 0,
+          a: next != null ? (next.a ?? "") : "",
+          f: next != null ? (next.f ?? "") : "",
+          col: next != null ? (next.col ?? "#000000") : "#000000",
+          failed: next != null ? (next.failed == true) : false,
+          on: 0, glow: 0, jolt: 0
+        } : tl)
+      }
+      tiles = tiles.map(tl => tl.empty && tl.y < -70 ? merge(tl, {y: tl.y + 602}) : tl)
+      if len(tilePending) > 0 {
+        let empties = sortBy(range(len(tiles)).filter(i => tiles[i].empty && tiles[i].y > 430), i => -tiles[i].y)
+        if len(empties) > 0 {
+          let fi = empties[0]
+          let nxt = first(tilePending)
+          tilePending = drop(tilePending, 1)
+          tiles = tiles.map((tl, i) => i == fi ? merge(tl, {
+            empty: false,
+            id: nxt.id ?? 0, a: nxt.a ?? "", f: nxt.f ?? "", col: nxt.col ?? "#000000",
+            failed: nxt.failed == true,
+            on: 0, glow: 0, jolt: 0
+          }) : tl)
+        }
+      }
+    }
+
+    // Output token rate sets the spider's pace while a CLI is active.
+    let paceTarget = len(active) == 0 ? 0.55 : clamp(0.95 + 0.13 * sqrt(max(0, activeTps)), 0.95, 2.4)
+    paceNow = paceNow + (paceTarget - paceNow) * min(1, d * 2.5)
+    phT = phT + d
+
+    let isIdle = len(active) == 0
+    let hunting = len(active) > 0 && !waitingNow && any(tiles, tl => !tl.empty)
+
+    if !hunting {
+      // Nothing to touch: no tile can stay lit or gripped.
+      if tileIdx >= 0 {
+        tiles = tiles.map((tl, i) => i == tileIdx ? merge(tl, {on: 0}) : tl)
+        tileIdx = -1
+        phase = "roam"
+        phT = 0
+      }
+      if waitingNow && !swingOn {
+        swingOn = true
+        swT = 0
+        swAx = 180
+        swX0 = sx
+        swY0 = sy
+        swLen = max(130, min(300, sy))
+        swAmp = (random() < 0.5 ? -1 : 1) * (0.3 + random() * 0.15)
+      }
+      if (isIdle || waitingNow) && swingOn {
+        // Hang from a silk thread and swing with a decaying pendulum.
+        swT = swT + d
+        let sAng = sin(swT * 3) * swAmp * pow(0.77880078, swT)
+        let tx = swAx + sin(sAng) * swLen
+        let ty = cos(sAng) * swLen
+        let e = [min(1, swT * 2.5)].map(smooth)[0]
+        sx = clamp(lerp(swX0, tx, e), 36, 324)
+        sy = clamp(lerp(swY0, ty, e), 55, 440)
+        bz = 48
+        let rawTurn = (pi / 2 - sAng) - sh
+        sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -3 * d, 3 * d)
+        let twave = sh - 1.9 + sin(T * 9) * 0.5
+        legs = legs.map(l => merge(l, {
+          x: waitingNow && l.i == 0 && l.s < 0
+            ? lerp(l.x, sx + cos(twave) * l.r * 1.1, min(1, d * 10))
+            : lerp(l.x, lerp(sx, sx + cos(sh + l.ang) * l.r, 0.62) - sin(sAng) * 14, min(1, d * 9)),
+          y: waitingNow && l.i == 0 && l.s < 0
+            ? lerp(l.y, sy + sin(twave) * l.r * 1.1 - 12, min(1, d * 10))
+            : lerp(l.y, lerp(sy, sy + sin(sh + l.ang) * l.r, 0.62), min(1, d * 9)),
+          z: waitingNow && l.i == 0 && l.s < 0
+            ? lerp(l.z, 42 + sin(T * 10) * 16, min(1, d * 10))
+            : lerp(l.z, 24 + sin(T * 5 + l.i + l.s) * 9, min(1, d * 9)),
+          k: 1, grip: false, free: 0, hit: 0
+        }))
+        if swT > 5 && !waitingNow {
+          swingOn = false
+          legs = legs.map(l => merge(l, {
+            sx: l.x, sy: l.y, sz: l.z,
+            tx: sx + cos(sh + l.ang) * l.r,
+            ty: sy + sin(sh + l.ang) * l.r,
+            d: 0.12 + random() * 0.12, k: 0,
+            lim: 18 + random() * 18, r: 66 + random() * 34,
+            free: 0, hit: 0, grip: false
+          }))
+          gx = sx
+          gy = sy
+          rest = 0.6
+        }
+      } else {
+        // Walk about in bursts while no planted leg is swinging, or roam
+        // without touching tiles while an active CLI has no concrete tile yet.
+        rest = rest - d
+        let dx = gx - sx
+        let dy = gy - sy
+        let dd = sqrt(dx * dx + dy * dy)
+        if dd > 6 {
+          let rawTurn = atan2(dy, dx) - sh
+          sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -3 * paceNow * d, 3 * paceNow * d)
+        }
+        let down = count(legs, l => l.k >= 1) / 8
+        let push = pow(abs(sin(T * 8 * max(0.65, paceNow))), 3)
+        let qdiff = atan2(dy, dx) - sh
+        let v = dd > 6 ? min(120 * paceNow, dd * 2) * max(0, cos(qdiff)) * push * down : 0
+        sx = clamp(sx + cos(sh) * v * d, 45, 315)
+        sy = clamp(sy + sin(sh) * v * d, 60, 415)
+        bz = 34 - push * 4
+        legs = [0, 1].reduce((ls, allow) => ls.map(l => (
+          l.k < 1
+            ? merge(l, {
+                k: min(1, l.k + d / l.d),
+                x: lerp(l.sx, l.tx, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                y: lerp(l.sy, l.ty, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                z: lerp(l.sz, 0, [min(1, l.k + d / l.d)].map(smooth)[0]) + sin(min(1, l.k + d / l.d) * pi) * 18,
+                grip: false
+              })
+            : (
+              l.grp == allow
+              && (
+                (sqrt(pow(sx + cos(sh + l.ang) * l.r - l.x, 2) + pow(sy + sin(sh + l.ang) * l.r - l.y, 2)) > l.lim && !any(ls, o => o.grp != l.grp && o.k < 1))
+                || sqrt(pow(sx + cos(sh + l.ang) * l.r - l.x, 2) + pow(sy + sin(sh + l.ang) * l.r - l.y, 2)) > 66
+                || (random() < d * 0.18 && !any(ls, o => o.grp != l.grp && o.k < 1))
+              )
+              ? merge(l, {
+                  sx: l.x, sy: l.y, sz: l.z,
+                  tx: sx + cos(sh + l.ang) * l.r + random() * 16 - 8,
+                  ty: sy + sin(sh + l.ang) * l.r + random() * 16 - 8,
+                  d: (0.09 + random() * 0.11) / max(0.65, paceNow), k: 0,
+                  lim: 18 + random() * 18, r: 66 + random() * 34,
+                  free: 0, hit: 0, grip: false
+                })
+              : l
+            )
+        )), legs)
+        if dd < 10 && rest < 0 {
+          if isIdle && random() < 0.5 {
+            swingOn = true
+            swT = 0
+            swAx = 140 + random() * 80
+            swX0 = sx
+            swY0 = sy
+            swLen = max(130, min(300, sy))
+            swAmp = (random() < 0.5 ? -1 : 1) * (0.3 + random() * 0.15)
+          } else {
+            gx = 90 + random() * 180
+            gy = 90 + random() * 330
+            rest = 0.4 + random() * 0.8
+          }
+        }
+      }
+    } else {
+      swingOn = false
+      if tileIdx < 0 || tileIdx >= len(tiles) || tiles[tileIdx].empty || tiles[tileIdx].y < 20 {
+        if tileIdx >= 0 && tileIdx < len(tiles) {
+          tiles = tiles.map((tl, i) => i == tileIdx ? merge(tl, {on: 0}) : tl)
+        }
+        tileIdx = -1
+        if phase != "roam" {
+          phase = "roam"
+          phT = 0
+        }
+        // No tile in reach yet: walk toward the middle and look again.
+        gx = 180
+        gy = 250
+        let dx = gx - sx
+        let dy = gy - sy
+        let dd = sqrt(dx * dx + dy * dy)
+        if dd > 6 {
+          let rawTurn = atan2(dy, dx) - sh
+          sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -3 * paceNow * d, 3 * paceNow * d)
+        }
+        let down = count(legs, l => l.k >= 1) / 8
+        let push = pow(abs(sin(T * 8 * max(0.65, paceNow))), 3)
+        let qdiff = atan2(dy, dx) - sh
+        let v = dd > 6 ? min(120 * paceNow, dd * 2) * max(0, cos(qdiff)) * push * down : 0
+        sx = clamp(sx + cos(sh) * v * d, 45, 315)
+        sy = clamp(sy + sin(sh) * v * d, 60, 415)
+        bz = 34 - push * 4
+        legs = [0, 1].reduce((ls, allow) => ls.map(l => (
+          l.k < 1
+            ? merge(l, {
+                k: min(1, l.k + d / l.d),
+                x: lerp(l.sx, l.tx, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                y: lerp(l.sy, l.ty, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                z: lerp(l.sz, 0, [min(1, l.k + d / l.d)].map(smooth)[0]) + sin(min(1, l.k + d / l.d) * pi) * 18,
+                grip: false
+              })
+            : (
+              l.grp == allow
+              && (
+                (sqrt(pow(sx + cos(sh + l.ang) * l.r - l.x, 2) + pow(sy + sin(sh + l.ang) * l.r - l.y, 2)) > l.lim && !any(ls, o => o.grp != l.grp && o.k < 1))
+                || sqrt(pow(sx + cos(sh + l.ang) * l.r - l.x, 2) + pow(sy + sin(sh + l.ang) * l.r - l.y, 2)) > 66
+                || (random() < d * 0.18 && !any(ls, o => o.grp != l.grp && o.k < 1))
+              )
+              ? merge(l, {
+                  sx: l.x, sy: l.y, sz: l.z,
+                  tx: sx + cos(sh + l.ang) * l.r + random() * 16 - 8,
+                  ty: sy + sin(sh + l.ang) * l.r + random() * 16 - 8,
+                  d: (0.09 + random() * 0.11) / max(0.65, paceNow), k: 0,
+                  lim: 18 + random() * 18, r: 66 + random() * 34,
+                  free: 0, hit: 0, grip: false
+                })
+              : l
+            )
+        )), legs)
+        if phT > 0.5 {
+          let cs = range(len(tiles)).filter(i => !tiles[i].empty && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
+          if len(cs) > 0 {
+            tileIdx = cs[floor(random() * len(cs))]
+            phase = "wind"
+            phT = 0
+            strikes = 0
+          } else {
+            phT = 0
+          }
+        }
+      } else {
+        let b = tiles[tileIdx]
+        let left = b.x < 180
+        let bx = left ? b.x + b.w + 48 : b.x - 48
+        let by = b.y + b.h / 2
+        let face = left ? pi : 0
+
+        if phase == "wind" {
+          // Wind-up: dip low, lean back from the tile, raise the front pair,
+          // and let the rear legs plant and take the load.
+          let k = clamp(phT / 0.42, 0, 1)
+          let rawTurn = atan2(by - sy, bx - sx) - sh
+          sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -9 * d, 9 * d)
+          sx = sx - cos(sh) * d * 26 * k
+          sy = sy - sin(sh) * d * 26 * k
+          bz = lerp(34, 19, [k].map(smooth)[0])
+          legs = legs.map(l => (
+            l.i == 0
+              ? merge(l, {
+                  k: 1, grip: false,
+                  x: lerp(l.x, lerp(sx, sx + cos(sh + l.ang) * l.r, 0.5), min(1, d * 14)),
+                  y: lerp(l.y, lerp(sy, sy + sin(sh + l.ang) * l.r, 0.5), min(1, d * 14)),
+                  z: lerp(l.z, 55, min(1, d * 14))
+                })
+              : (
+                l.k < 1
+                  ? merge(l, {
+                      k: min(1, l.k + d / l.d),
+                      x: lerp(l.sx, l.tx, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                      y: lerp(l.sy, l.ty, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                      z: lerp(l.sz, 0, [min(1, l.k + d / l.d)].map(smooth)[0]) + sin(min(1, l.k + d / l.d) * pi) * 16,
+                      grip: false
+                    })
+                  : (
+                    sqrt(pow(sx + cos(sh + l.ang) * l.r - l.x, 2) + pow(sy + sin(sh + l.ang) * l.r - l.y, 2)) > 48
+                    && !any(legs, o => o.i > 0 && o.grp != l.grp && o.k < 1)
+                      ? merge(l, {
+                          sx: l.x, sy: l.y, sz: l.z,
+                          tx: sx + cos(sh + l.ang) * l.r,
+                          ty: sy + sin(sh + l.ang) * l.r,
+                          d: 0.1, k: 0,
+                          lim: 18 + random() * 18, r: 66 + random() * 34,
+                          free: 0, hit: 0, grip: false
+                        })
+                      : l
+                  )
+              )
+          ))
+          if k >= 1 {
+            phase = "strike"
+            phT = 0
+            strikes = 0
+            legs = legs.map(l => l.i == 0 ? merge(l, {sx: l.x, sy: l.y, sz: l.z, hit: 0}) : l)
+          }
+        } else if phase == "strike" {
+          // Strike: the front pair whip to the tile edge one just after the
+          // other, each landing with a flash and jolt.
+          legs = legs.map(l => [clamp((phT - (l.s < 0 ? 0 : 0.09)) / 0.11, 0, 1)].map(kf => (
+            l.i != 0
+              ? l
+              : merge(l, {
+                  k: 1,
+                  x: lerp(l.sx, b.x < 180 ? b.x + b.w - 3 : b.x + 3, 1 - pow(1 - kf, 3)),
+                  y: lerp(l.sy, b.y + b.h / 2 + l.s * (b.x < 180 ? -1 : 1) * 15, 1 - pow(1 - kf, 3)),
+                  z: lerp(l.sz, 0, 1 - pow(1 - kf, 3)) + sin(kf * pi) * 22,
+                  grip: kf >= 1
+                })
+          ))[0])
+          if strikes == 0 && phT >= 0.11 {
+            strikes = 1
+            tiles = tiles.map((tl, i) => i == tileIdx ? merge(tl, {on: 1, jolt: 1}) : tl)
+          }
+          if strikes == 1 && phT >= 0.2 {
+            strikes = 2
+            tiles = tiles.map((tl, i) => i == tileIdx ? merge(tl, {on: 1, jolt: 1}) : tl)
+          }
+          if phT > 0.22 {
+            phase = "anchor"
+            phT = 0
+          }
+        } else if phase == "anchor" {
+          // Anchor: feet hook the edge, legs snap tight and the body pauses.
+          legs = legs.map(l => l.i == 0 ? merge(l, {
+            x: b.x < 180 ? b.x + b.w - 3 : b.x + 3,
+            y: b.y + b.h / 2 + l.s * (b.x < 180 ? -1 : 1) * 15,
+            z: 0, k: 1, grip: true
+          }) : l)
+          bz = lerp(bz, 17, min(1, d * 15))
+          if phT > 0.17 {
+            phase = "haul"
+            phT = 0
+            ox = sx
+            oy = sy
+            hDur = max(0.42, sqrt(pow(bx - sx, 2) + pow(by - sy, 2)) / 310)
+            legs = legs.map(l => l.i > 0 ? merge(l, {free: 0, k: 1, grip: false}) : l)
+          }
+        } else if phase == "haul" {
+          // Haul: front legs fold and yank the body over in a fast cubic
+          // surge, rising off the page while the shadow shrinks.
+          let k = clamp(phT / max(0.05, hDur), 0, 1)
+          let e = k < 0.5 ? 4 * k * k * k : 1 - pow(-2 * k + 2, 3) / 2
+          sx = lerp(ox, bx, e)
+          sy = lerp(oy, by, e)
+          bz = 17 + sin(k * pi) * 42 + k * 17
+          let rawTurn = face - sh
+          sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -6 * d, 6 * d)
+          legs = legs.map(l => l.i == 0 ? merge(l, {
+            x: b.x < 180 ? b.x + b.w - 3 : b.x + 3,
+            y: b.y + b.h / 2 + l.s * (b.x < 180 ? -1 : 1) * 15,
+            z: 0, k: 1, grip: true, free: 0
+          }) : l)
+          // Follow-through: rear legs release and step in behind one by one,
+          // stretching over the page with a high arc.
+          legs = legs.map(l => (
+            l.i == 0 || l.free == 1
+              ? l
+              : (
+                k > 0.3 + (l.i - 1) * 0.17 + (l.s > 0 ? 0.08 : 0)
+                  ? merge(l, {
+                      sx: l.x, sy: l.y, sz: l.z,
+                      tx: bx + cos(sh + l.ang) * l.r,
+                      ty: by + sin(sh + l.ang) * l.r,
+                      d: 0.17 / max(0.7, paceNow), k: 0, free: 1,
+                      lim: 18 + random() * 18, r: 66 + random() * 34,
+                      hit: 0, grip: false
+                    })
+                  : l
+              )
+          ))
+          legs = legs.map(l => (
+            l.i == 0 || l.free != 1 || l.k >= 1
+              ? l
+              : merge(l, {
+                  k: min(1, l.k + d / l.d),
+                  x: lerp(l.sx, l.tx, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                  y: lerp(l.sy, l.ty, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                  z: lerp(l.sz, 0, [min(1, l.k + d / l.d)].map(smooth)[0]) + sin(min(1, l.k + d / l.d) * pi) * 28,
+                  grip: false
+                })
+          ))
+          if k >= 1 {
+            phase = "land"
+            phT = 0
+            ox = sx
+            oy = sy
+          }
+        } else {
+          // Land: overshoot, bounce back, settle with bent knees, tap the
+          // tile, and keep every gripping foot stuck to it as it scrolls.
+          let osc = pow(0.00033546, phT) * sin(phT * 18)
+          sx = ox + (face != 0 ? -1 : 1) * osc * 13
+          sy = sy - 11 * d
+          bz = 34 - osc * 16
+          let rawTurn = face - sh
+          sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -6 * d, 6 * d)
+          legs = legs.map(l => (
+            l.i == 0
+              ? merge(l, {
+                  x: b.x < 180 ? b.x + b.w - 3 : b.x + 3,
+                  y: b.y + b.h / 2 + l.s * (b.x < 180 ? -1 : 1) * 15,
+                  z: (phT > 0.5 ? max(0, sin(phT * 11 + (l.s < 0 ? 0 : pi))) : 0) * 16,
+                  k: 1, grip: true, free: 0, hit: 0
+                })
+              : (
+                l.k < 1
+                  ? merge(l, {
+                      k: min(1, l.k + d / l.d),
+                      x: lerp(l.sx, l.tx, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                      y: lerp(l.sy, l.ty, [min(1, l.k + d / l.d)].map(smooth)[0]),
+                      z: lerp(l.sz, 0, [min(1, l.k + d / l.d)].map(smooth)[0]) + sin(min(1, l.k + d / l.d) * pi) * 16,
+                      grip: false
+                    })
+                  : merge(l, {y: l.y - 11 * d})
+              )
+          ))
+          if phT > 2 {
+            gx = sx
+            gy = sy
+            let oldI = tileIdx
+            tiles = tiles.map((tl, i) => i == oldI ? merge(tl, {on: 0}) : tl)
+            let cs = range(len(tiles)).filter(i => !tiles[i].empty && i != oldI && tiles[i].y > 70 && tiles[i].y < 390 && sqrt(pow(tiles[i].x + 52 - sx, 2) + pow(tiles[i].y + 27 - sy, 2)) > 90)
+            if len(cs) > 0 {
+              tileIdx = cs[floor(random() * len(cs))]
+              phase = "wind"
+              phT = 0
+              strikes = 0
+            } else {
+              tileIdx = -1
+              phase = "roam"
+              phT = 0
+            }
+          }
+        }
+      }
+    }
+
+    // ── Globe simulation: spider over the 3D folder globe ─────────────
+    if view == "globe" {
+      if !gLegInit {
+        gLegInit = true
+        gLegs = G_LEGDEF.map(q => merge(q, {r: 78 + random() * 34, d: 0.13, x: 0, y: 0, k: 1, grip: "", sx: 0, sy: 0, onx: 0, ony: 0, onz: 1}))
+        gLegs = gLegs.map(l => merge(l, {x: gSX + cos(gSH + l.ang) * l.r, y: gSY + sin(gSH + l.ang) * l.r}))
+        let hx0 = gLegs.map(l => (l.x - CX) / RAD)
+        let hy0 = gLegs.map(l => -(l.y - CY) / RAD)
+        let hm0 = hx0.map((x, i) => sqrt(x * x + hy0[i] * hy0[i]))
+        let hs0 = hm0.map(m => m > 0.95 ? 0.95 / m : 1)
+        let hxc0 = hx0.map((x, i) => x * hs0[i])
+        let hyc0 = hy0.map((y, i) => y * hs0[i])
+        let hq0 = hxc0.map((x, i) => sqrt(max(0, 1 - x * x - hyc0[i] * hyc0[i])))
+        let cp0 = cos(gPitch)
+        let sp0 = sin(gPitch)
+        let cw0 = cos(gYaw)
+        let sw0 = sin(gYaw)
+        let hvy0 = hyc0.map((y, i) => y * cp0 + hq0[i] * sp0)
+        let hz10 = hyc0.map((y, i) => -y * sp0 + hq0[i] * cp0)
+        let hox0 = hxc0.map((x, i) => x * cw0 - hz10[i] * sw0)
+        let hoz0 = hxc0.map((x, i) => x * sw0 + hz10[i] * cw0)
+        gLegs = gLegs.map((l, i) => merge(l, {onx: hox0[i], ony: hvy0[i], onz: hoz0[i]}))
+      }
+      if len(gGlow) == len(gNodes) {
+        gGlow = gGlow.map((v, i) => v + ((gNodeOnNow[i] ?? 0) - v) * min(1, d * 18))
+      }
+      // Keep one far active target as the focus; a free leg will grip the
+      // rim "turn" anchor and rotate the globe to bring it to the spider.
+      let gFocusStill = gFocusKey != "" && any(gFarT, t => t.key == gFocusKey)
+      if waitingNow {
+        gFocusKey = ""
+      } else if !gFocusStill {
+        let gBest = first(gFarT.sortBy(t => -t.rz)) ?? null
+        gFocusKey = gBest != null ? gBest.key : ""
+      }
+      let gTurning = any(gLegs, l => l.grip == "turn")
+      // Only a gripping turn leg rotates the globe toward the focus target;
+      // otherwise the globe holds still while working, or drifts/spins idle.
+      if gTurning && gFocusTg != null && !waitingNow {
+        let mx = gFocusTg.tx
+        let my = gFocusTg.ty
+        let mz = gFocusTg.tz
+        let ml = max(0.0001, sqrt(mx * mx + my * my + mz * mz))
+        let tyaw = -atan2(mx, mz)
+        gYaw = gYaw + atan2(sin(tyaw - gYaw), cos(tyaw - gYaw)) * min(1, d * 1.5)
+        let tpit = atan2(my / ml, sqrt(mx * mx + mz * mz) / ml)
+        gPitch = gPitch + (tpit - gPitch) * min(1, d * 1.2)
+      } else if len(active) == 0 && len(gAllTg) == 0 {
+        gYaw = gYaw + gSpin * d
+        gSpin = gSpin * pow(0.45, d)
+        if abs(gSpin) < 0.05 { gSpin = 0 }
+      }
+      // Hang from silk for a permission wait, or sometimes while idle.
+      if waitingNow && !gSwingOn {
+        gSwingOn = true
+        gSwT = 0
+        gSwAx = 180
+        gSwX0 = gSX
+        gSwY0 = gSY
+        gSwLen = 210
+        gSwAmp = (random() < 0.5 ? -1 : 1) * (0.3 + random() * 0.15)
+        gSwDir = random() < 0.5 ? -1 : 1
+        gSwKick = random() < 0.6
+        gSwDone = false
+        gSpin = 0
+        gLegs = gLegs.map(l => merge(l, {grip: "", k: 1}))
+      } else if len(active) == 0 && !gSwingOn {
+        gRest = gRest - d
+        if gRest < 0 {
+          gSwingOn = true
+          gSwT = 0
+          gSwAx = 140 + random() * 80
+          gSwX0 = gSX
+          gSwY0 = gSY
+          gSwLen = 170 + random() * 80
+          gSwAmp = (random() < 0.5 ? -1 : 1) * (0.3 + random() * 0.15)
+          gSwDir = random() < 0.5 ? -1 : 1
+          gSwKick = random() < 0.6
+          gSwDone = false
+          gSpin = 0
+          gLegs = gLegs.map(l => merge(l, {grip: "", k: 1}))
+        }
+      }
+      // An action arriving after a permission reply cancels the wait hang.
+      if gSwingOn && len(active) > 0 && !waitingNow { gSwT = max(gSwT, 5.1) }
+      if gSwingOn {
+        gSwT = gSwT + d
+        let hangA = gSwDir * sin(gSwT * 2.6) * 0.6 * pow(0.88692044, gSwT)
+        let hk = min(1, gSwT * 1.8)
+        let he = hk * hk * (3 - 2 * hk)
+        gSX = clamp(lerp(gSwX0, gSwAx + sin(hangA) * gSwLen, he), 30, 330)
+        gSY = clamp(lerp(gSwY0, cos(hangA) * gSwLen + 24, he), 45, 445)
+        let turnA = atan2(sin(1.57 - hangA - gSH), cos(1.57 - hangA - gSH))
+        gSH = gSH + clamp(turnA, -4 * d, 4 * d)
+        if gSwKick && gSwT > 1.6 && gSwT < 2.3 && !gSwDone {
+          gSwDone = true
+          gSpin = gSwDir * (3.5 + random() * 2.5)
+        }
+        let waveA = gSH - 1.9 + sin(T * 8) * 0.5
+        gLegs = gLegs.map(l => merge(l, {
+          x: waitingNow && l.i == 0 && l.s < 0
+            ? lerp(l.x, gSX + cos(waveA) * l.r * 1.1, min(1, d * 10))
+            : lerp(l.x, lerp(gSX, gSX + cos(gSH + l.ang) * l.r, 0.55) + sin(T * 6 + l.i * 2 + l.s) * 5, min(1, d * 10)),
+          y: waitingNow && l.i == 0 && l.s < 0
+            ? lerp(l.y, gSY + sin(waveA) * l.r * 1.1 - 10, min(1, d * 10))
+            : lerp(l.y, lerp(gSY, gSY + sin(gSH + l.ang) * l.r, 0.55) + cos(T * 6 + l.i * 2 + l.s) * 5, min(1, d * 10)),
+          k: 1, grip: ""
+        }))
+        if gSwT > 5 && !waitingNow {
+          gSwingOn = false
+          gRest = 2 + random() * 3
+          let nr0 = gLegs.map(l => 74 + random() * 40)
+          let nd0 = gLegs.map(l => 0.15 + random() * 0.15)
+          let nax0 = gLegs.map((l, i) => gSX + cos(gSH + l.ang) * nr0[i])
+          let nay0 = gLegs.map((l, i) => gSY + sin(gSH + l.ang) * nr0[i])
+          let nxr0 = nax0.map(px => (px - CX) / RAD)
+          let nyr0 = nay0.map(py => -(py - CY) / RAD)
+          let nm0 = nxr0.map((x, i) => sqrt(x * x + nyr0[i] * nyr0[i]))
+          let ns0 = nm0.map(m => m > 0.95 ? 0.95 / m : 1)
+          let nxc0 = nxr0.map((x, i) => x * ns0[i])
+          let nyc0 = nyr0.map((y, i) => y * ns0[i])
+          let nq0 = nxc0.map((x, i) => sqrt(max(0, 1 - x * x - nyc0[i] * nyc0[i])))
+          let cp0b = cos(gPitch)
+          let sp0b = sin(gPitch)
+          let cw0b = cos(gYaw)
+          let sw0b = sin(gYaw)
+          let nvy0 = nyc0.map((y, i) => y * cp0b + nq0[i] * sp0b)
+          let nz10 = nyc0.map((y, i) => -y * sp0b + nq0[i] * cp0b)
+          let nox0 = nxc0.map((x, i) => x * cw0b - nz10[i] * sw0b)
+          let noz0 = nxc0.map((x, i) => x * sw0b + nz10[i] * cw0b)
+          gLegs = gLegs.map((l, i) => merge(l, {
+            r: nr0[i], d: nd0[i], sx: l.x, sy: l.y, k: 0, grip: "",
+            onx: nox0[i], ony: nvy0[i], onz: noz0[i]
+          }))
+        }
+      } else {
+        // Stay near the centre: gather under near targets, or wait centrally
+        // while a leg turns the globe, or roam a small central patch.
+        let useN = len(gNearT)
+        let useT = len(gTurnT) > 0
+        let gmx = useN > 0 ? sum(gNearT, t => t.x) / useN : CX
+        let gmy = useN > 0 ? sum(gNearT, t => t.y) / useN : CY
+        let goalX = useN > 0 ? CX + clamp((gmx - CX) * 0.4, -52, 52) : (useT ? CX : gGoalX)
+        let goalY = useN > 0 ? CY + 24 + clamp((gmy - CY) * 0.35, -45, 45) : (useT ? CY + 18 : gGoalY)
+        let g0x = goalX - gSX
+        let g0y = goalY - gSY
+        let g0d = sqrt(g0x * g0x + g0y * g0y)
+        if useN > 0 || useT {
+          gGoalX = goalX
+          gGoalY = goalY
+        } else if g0d < 10 {
+          let ga = random() * 2 * pi
+          let gr = 12 + random() * 58
+          gGoalX = CX + cos(ga) * gr
+          gGoalY = CY + sin(ga) * gr
+        }
+        let gdx = gGoalX - gSX
+        let gdy = gGoalY - gSY
+        let gd = sqrt(gdx * gdx + gdy * gdy)
+        let gq = atan2(gdy, gdx) - gSH
+        if gd > 8 { gSH = gSH + clamp(atan2(sin(gq), cos(gq)), -6 * d, 6 * d) }
+        let gdown = count(gLegs, l => l.k >= 1) / 8
+        let gpush = pow(abs(sin(T * 8)), 2)
+        let gspd = gd > 6 ? min(useN > 0 || useT ? 190 : 75, gd * 4) * max(0, cos(gq)) * gpush * gdown : 0
+        gSX = clamp(gSX + cos(gSH) * gspd * d, CX - 92, CX + 92)
+        gSY = clamp(gSY + sin(gSH) * gspd * d, CY - 78, CY + 92)
+        let lrx = gLegs.map(l => (l.x - CX) / RAD)
+        let lry = gLegs.map(l => -(l.y - CY) / RAD)
+        let lm = lrx.map((x, i) => sqrt(x * x + lry[i] * lry[i]))
+        let lsc = lm.map(m => m > 0.95 ? 0.95 / m : 1)
+        let lxc = lrx.map((x, i) => x * lsc[i])
+        let lyc = lry.map((y, i) => y * lsc[i])
+        let lqz = lxc.map((x, i) => sqrt(max(0, 1 - x * x - lyc[i] * lyc[i])))
+        let cp = cos(gPitch)
+        let sp = sin(gPitch)
+        let cw = cos(gYaw)
+        let sw = sin(gYaw)
+        let lvy = lyc.map((y, i) => y * cp + lqz[i] * sp)
+        let lz1 = lyc.map((y, i) => -y * sp + lqz[i] * cp)
+        let lox = lxc.map((x, i) => x * cw - lz1[i] * sw)
+        let loz = lxc.map((x, i) => x * sw + lz1[i] * cw)
+        gLegs = gLegs.map((l, i) => l.grip != "" && !any(gTargets, t => t.key == l.grip) ? merge(l, {grip: "", sx: l.x, sy: l.y, k: 1, onx: lox[i], ony: lvy[i], onz: loz[i]}) : l)
+        gLegs = gTargets.reduce((ls, t) =>
+          any(ls, l => l.grip == t.key)
+            ? ls
+            : ls.map(l => l.id == (first(ls.filter(o => o.grip == "").sortBy(o => pow(o.x - t.x, 2) + pow(o.y - t.y, 2))) ?? {id: -1}).id
+                ? merge(l, {grip: t.key, sx: l.x, sy: l.y, k: 0})
+                : l)
+        , gLegs)
+        let prx = gLegs.map(l => l.onx * cw + l.onz * sw)
+        let pz1 = gLegs.map(l => -l.onx * sw + l.onz * cw)
+        let pry = gLegs.map((l, i) => l.ony * cp - pz1[i] * sp)
+        let prz = gLegs.map((l, i) => l.ony * sp + pz1[i] * cp)
+        let psc = prz.map(z => 1 + z * 0.1)
+        let ppx = gLegs.map((l, i) => CX + prx[i] * RAD * psc[i])
+        let ppy = gLegs.map((l, i) => CY - pry[i] * RAD * psc[i])
+        let ghx = gLegs.map(l => gSX + cos(gSH + l.ang) * l.r)
+        let ghy = gLegs.map(l => gSY + sin(gSH + l.ang) * l.r)
+        let goff = gLegs.map((l, i) => sqrt(pow(ghx[i] - ppx[i], 2) + pow(ghy[i] - ppy[i], 2)))
+        let gthr = gLegs.map(l => 26 + random() * 20)
+        let goth = gLegs.map(l => any(gLegs, o => o.grip == "" && o.grp != l.grp && o.k < 1))
+        let gre = gLegs.map((l, i) => l.grip == "" && l.k >= 1 && (prz[i] < 0 || goff[i] > 76 || (goff[i] > gthr[i] && !goth[i])))
+        let gnr = gLegs.map(l => 74 + random() * 40)
+        let gnd = gLegs.map(l => 0.08 + random() * 0.09)
+        let gnx = gLegs.map((l, i) => gSX + cos(gSH + l.ang) * gnr[i] + (random() * 14 - 7))
+        let gny = gLegs.map((l, i) => gSY + sin(gSH + l.ang) * gnr[i] + (random() * 14 - 7))
+        let gnrx = gnx.map(px => (px - CX) / RAD)
+        let gnry = gny.map(py => -(py - CY) / RAD)
+        let gnm = gnrx.map((x, i) => sqrt(x * x + gnry[i] * gnry[i]))
+        let gnsc = gnm.map(m => m > 0.95 ? 0.95 / m : 1)
+        let gnxc = gnrx.map((x, i) => x * gnsc[i])
+        let gnyc = gnry.map((y, i) => y * gnsc[i])
+        let gnqz = gnxc.map((x, i) => sqrt(max(0, 1 - x * x - gnyc[i] * gnyc[i])))
+        let gnvy = gnyc.map((y, i) => y * cp + gnqz[i] * sp)
+        let gnz1 = gnyc.map((y, i) => -y * sp + gnqz[i] * cp)
+        let gnox = gnxc.map((x, i) => x * cw - gnz1[i] * sw)
+        let gnoz = gnxc.map((x, i) => x * sw + gnz1[i] * cw)
+        let gtg = gLegs.map(l => find(gTargets, t => t.key == l.grip) ?? {x: CX, y: CY})
+        let gk0 = gLegs.map(l => min(1, l.k + d / 0.1))
+        let gk1 = gLegs.map(l => min(1, l.k + d / l.d))
+        let gke = gk1.map(k => k * k * (3 - 2 * k))
+        gLegs = gLegs.map((l, i) => (
+          l.grip != ""
+            ? merge(l, {
+                k: gk0[i],
+                x: lerp(l.sx, gtg[i].x, gk0[i]),
+                y: lerp(l.sy, gtg[i].y, gk0[i]) - sin(gk0[i] * pi) * 26 + (gk0[i] >= 1 ? max(0, sin(T * 12 + l.i * 3)) * -4 : 0)
+              })
+            : gre[i]
+              ? merge(l, {
+                  r: gnr[i], d: gnd[i], sx: l.x, sy: l.y, k: 0, grip: "",
+                  onx: gnox[i], ony: gnvy[i], onz: gnoz[i]
+                })
+              : l.k < 1
+                ? merge(l, {
+                    k: gk1[i],
+                    x: lerp(l.sx, ppx[i], gke[i]),
+                    y: lerp(l.sy, ppy[i], gke[i]) - sin(gk1[i] * pi) * 16
+                  })
+                : merge(l, {x: ppx[i], y: ppy[i]})
+        ))
+      }
+    }
+
+    // 3D pose and body for the active view, including the failure recoil.
+    if view == "tiles" {
+      bodyX = sx - cos(sh) * rec * 18
+      bodyY = sy - sin(sh) * rec * 18
+      zLift = bz + sin(T * 3) * 2
+      let p1 = legs.map(l => merge(l, {
+        hx: bodyX + cos(sh + l.ang) * 9,
+        hy: bodyY + sin(sh + l.ang) * 9
+      }))
+      let p2 = p1.map(l => merge(l, {
+        dd: sqrt(pow(l.x - l.hx, 2) + pow(l.y - l.hy, 2) + pow(zLift - l.z, 2)),
+        outa: atan2(l.y - l.hy, l.x - l.hx)
+      }))
+      let p3 = p2.map(l => merge(l, {bend: sqrt(max(0, pow(max(l.len, l.dd * 1.03) / 2, 2) - l.dd * l.dd / 4))}))
+      let p4 = p3.map(l => merge(l, {
+        kx: (l.hx + l.x) / 2 + cos(l.outa) * l.bend * 0.3,
+        ky: (l.hy + l.y) / 2 + sin(l.outa) * l.bend * 0.3,
+        kz: (zLift + l.z) / 2 + l.bend * 0.85
+      }))
+      let p5 = p4.map(l => merge(l, {
+        hipx: l.hx + (l.hx - 180) * zLift * 0.0012,
+        hipy: l.hy - zLift * 0.75,
+        kneex: l.kx + (l.kx - 180) * l.kz * 0.0012,
+        kneey: l.ky - l.kz * 0.75,
+        footx: l.x + (l.x - 180) * l.z * 0.0012,
+        footy: l.y - l.z * 0.75
+      }))
+      pose = sortBy(p5, q => q.kneey)
+
+      let cs = cos(sh)
+      let sn = sin(sh)
+      bodyPts = [[14, -4, 4], [14, 4, 4], [-20, 8, 9], [-20, -8, 9]].map(q => [
+        (bodyX + cs * q[0] - sn * q[1]) + ((bodyX + cs * q[0] - sn * q[1]) - 180) * (zLift + q[2]) * 0.0012,
+        (bodyY + sn * q[0] + cs * q[1]) - (zLift + q[2]) * 0.75
+      ])
+      let rz = zLift + 10
+      let rwx = bodyX - cs * 12
+      let rwy = bodyY - sn * 12
+      ringPt = {
+        x: rwx + (rwx - 180) * rz * 0.0012,
+        y: rwy - rz * 0.75
+      }
+    } else {
+      bodyX = gSX - cos(gSH) * rec * 16
+      bodyY = gSY - sin(gSH) * rec * 16
+      zLift = 0
+      pose = []
+      bodyPts = []
+      ringPt = {x: 0, y: 0}
+    }
+  }
+
+  Box {
+    fill: true
+    Canvas {
+      fill: true
+      ripple: false
+      onTap: {
+        let tx = x * 360 / max(1, tileWidth ?? 360)
+        let ty = y * 500 / max(1, tileHeight ?? 500)
+        if tx >= 252 && tx <= 354 && ty >= 4 && ty <= 34 {
+          view = tx < 303 ? "globe" : "tiles"
+        }
+      }
+      let zx = width / 360
+      let zy = height / 500
+      scale(zx, zy, 0, 0) {
+        if view == "tiles" {
+          // Real active CLI activity, scrolling bottom to top; fades out when idle.
+          if tileFade > 0.02 {
+            layer(min(1, tileFade)) {
+              for tl in tiles {
+                if !tl.empty && tl.y > -60 && tl.y < 510 {
+                  let jx = sin(T * 60) * tl.jolt * 4 * (tl.x < 180 ? 1 : -1)
+                  let tx = tl.x + jx
+                  let tc = tl.failed ? red : tl.col
+                  let fl = tl.failed ? (0.35 + 0.35 * abs(sin(T * 20)) + failFlash * 0.3) : failFlash * 0.25
+                  let ta = 0.06 + tl.glow * 0.38 + fl * 0.14
+                  let ts = 0.45 + tl.glow * 0.55 + fl * 0.4
+                  let tt = 0.6 + tl.glow * 0.4
+                  rect(tx, tl.y, tl.w, tl.h, fill: alpha(tc, ta), stroke: alpha(tc, ts), width: 1 + tl.glow * 1.1 + fl * 0.8)
+                  if tl.y + 17 > -7 && tl.y + 17 < 507 {
+                    text(tl.a, tx + 8, tl.y + 17, size: 12, font: "mono", bold: true, color: alpha(foreground, tt), align: "start")
+                  }
+                  if tl.y + 37 > -7 && tl.y + 37 < 507 {
+                    text(tl.f, tx + 8, tl.y + 37, size: 11, font: "mono", color: alpha(foreground, tt), align: "start")
+                  }
+                }
+              }
+            }
+          }
+
+          // Idle silk thread the spider swings from.
+          if swingOn {
+            line(swAx, 0, bodyX + (bodyX - 180) * bz * 0.0012, bodyY - bz * 0.75, stroke: alpha(foreground, 0.35), width: 1, cap: "round")
+          }
+
+          // Soft mint shadows shrink and fade as the body rises off the page.
+          let shadowK = min(1, 34 / max(zLift, 1))
+          let shX = 6 * shadowK
+          let shY = 12 * shadowK
+          for q in pose {
+            line(q.hx + shX, q.hy + shY, q.kx + shX, q.ky + shY, stroke: alpha("#8fe0cf", 0.16 * shadowK), width: max(1, 3 * shadowK), cap: "round")
+            line(q.kx + shX, q.ky + shY, q.x + shX, q.y + shY, stroke: alpha("#8fe0cf", 0.16 * shadowK), width: max(1, 2 * shadowK), cap: "round")
+          }
+          rotate(deg(sh), bodyX + shX, bodyY + shY) {
+            scale(shadowK, (10 / 22) * shadowK, bodyX + shX, bodyY + shY) {
+              circle(bodyX + shX, bodyY + shY, 22, fill: alpha("#8fe0cf", 0.16 * shadowK))
+            }
+          }
+
+          // Eight long jointed legs: mint upper, lighter thinner lower, pink joints/feet.
+          for q in pose {
+            line(q.hipx, q.hipy, q.kneex, q.kneey, stroke: "#8fe0cf", width: 3, cap: "round")
+            line(q.kneex, q.kneey, q.footx, q.footy, stroke: "#b9f2e6", width: 2, cap: "round")
+            circle(q.kneex, q.kneey, 3.2, fill: "#ff6b9d")
+            circle(q.footx, q.footy, q.grip ? 4 : 2.6, fill: "#ff6b9d")
+          }
+
+          // Slim tapered dark body, mint outline, ringed dot.
+          path(bodyPts, closed: true, fill: "#0d2a2c", stroke: "#8fe0cf", width: 2)
+          circle(ringPt.x, ringPt.y, 4.5, fill: "#8fe0cf")
+          circle(ringPt.x, ringPt.y, 2, fill: "#05070b")
+        } else {
+          // ── Globe view: files/folders on a 3D sphere, active actions orbiting ──
+          circle(CX, CY, RAD * 1.04, stroke: alpha(foreground, 0.4), width: 1.2)
+          if len(gProj) > 0 && len(gProj) == len(gNodes) {
+            // Linking lines between real folder/file edges.
+            for e in mapEdges {
+              let pa = gProj[e.a] ?? {px: CX, py: CY, rz: -1, rel: ""}
+              let pb = gProj[e.b] ?? {px: CX, py: CY, rz: -1, rel: ""}
+              let ga = gGlow[e.a] ?? 0
+              let gb = gGlow[e.b] ?? 0
+              let gl = max(ga, gb)
+              let ae = find(gActs, a => a.fileRel != "" && (a.fileRel == pa.rel || a.fileRel == pb.rel))
+              let lcol = ae != null ? (ae.failed ? red : ae.col) : foreground
+              let lal = clamp(0.08 + max(0, pa.rz + pb.rz) * 0.1 + gl * 0.6, 0, 1)
+              line(pa.px, pa.py, pb.px, pb.py, stroke: alpha(lcol, lal), width: 0.8 + gl, cap: "round")
+            }
+            // Files and folders, back to front.
+            for p in gOrder {
+              let idx = p.idx
+              let glow = gGlow[idx] ?? 0
+              let act = find(gActs, a => a.fileRel != "" && a.fileRel == p.rel)
+              let actCol = act != null ? (act.failed ? red : act.col) : foreground
+              let depth = (p.rz + 1) / 2
+              let s = 3 + depth * 3 + (p.kind == "dir" ? 1.5 : 0) + glow * 3
+              let xs = p.px
+              let ys = p.py
+              let ic = glow > 0.3 ? actCol : foreground
+              let ia = 0.2 + depth * 0.7 + glow * 0.1
+              if glow > 0.05 {
+                circle(xs, ys, s * 2.4, fill: alpha(actCol, glow * 0.4))
+              }
+              if act != null && act.failed && failFlash > 0 {
+                circle(xs, ys, s * 2.9, stroke: alpha(red, 0.25 + 0.35 * abs(sin(T * 24))), width: 1.6)
+              }
+              if p.kind == "dir" {
+                rect(xs - s, ys - s * 0.5, s * 2, s * 1.3, fill: alpha(ic, ia))
+                rect(xs - s, ys - s, s, s * 0.6, fill: alpha(ic, ia))
+              } else if p.kind == "code" {
+                path([[xs - s * 0.3, ys - s], [xs - s, ys], [xs - s * 0.3, ys + s]], stroke: alpha(ic, ia), width: 1.4, cap: "round")
+                path([[xs + s * 0.3, ys - s], [xs + s, ys], [xs + s * 0.3, ys + s]], stroke: alpha(ic, ia), width: 1.4, cap: "round")
+              } else if p.kind == "img" {
+                rect(xs - s, ys - s, s * 2, s * 2, stroke: alpha(ic, ia), width: 1.4)
+                path([[xs - s, ys + s], [xs, ys - s * 0.2], [xs + s, ys + s]], closed: true, fill: alpha(ic, ia))
+              } else if p.kind == "note" {
+                rect(xs - s * 0.75, ys - s, s * 1.5, s * 2, stroke: alpha(ic, ia), width: 1.4)
+                rect(xs - s * 0.4, ys - s * 0.4, s * 0.8, max(1, s * 0.12), fill: alpha(ic, ia))
+                rect(xs - s * 0.4, ys + s * 0.2, s * 0.8, max(1, s * 0.12), fill: alpha(ic, ia))
+              } else {
+                circle(xs, ys, s * 0.8, stroke: alpha(ic, ia), width: 1.4)
+                rect(xs - 1, ys - 1, 2, 2, fill: alpha(ic, ia))
+              }
+              if act != null || (p.kind == "dir" && p.rz > 0.5) {
+                let rawLab = p.kind == "dir" ? p.name + "/" : p.name
+                let lab = len(rawLab) > 18 ? sub(rawLab, 0, 17) + "…" : rawLab
+                let lcol2 = act != null ? (act.failed ? red : foreground) : alpha(foreground, 0.78)
+                text(lab, xs, ys + s + 12, size: act != null ? 11 : 9, font: "mono", bold: act != null, color: lcol2, align: "center")
+              }
+            }
+          }
+          // Rim anchor where a leg grips to turn the globe toward a far target.
+          if gFocusFar && gFocusTg != null && !waitingNow {
+            let tcol = gFocusTg.failed ? red : gFocusTg.col
+            circle(gTurnX, gTurnY, 5 + 1.5 * abs(sin(T * 7)), stroke: alpha(tcol, 0.65), width: 1.2)
+          }
+          // Action objects for commands, websites, processes and off-map files orbit the globe.
+          for a in gOrbitPos {
+            let acol = a.failed ? red : a.col
+            let pulse = 0.14 + 0.08 * sin(T * 4 + num(a.id, 0))
+            circle(a.ox, a.oy, 9, fill: alpha(acol, pulse), stroke: alpha(acol, 0.85), width: 1.2)
+            if a.action == "run" {
+              text("$", a.ox, a.oy + 0.5, size: 9, font: "mono", bold: true, color: acol, align: "center")
+            } else if a.action == "web" || a.action == "search" {
+              circle(a.ox, a.oy, 3.4, stroke: acol, width: 1)
+              line(a.ox - 3.2, a.oy, a.ox + 3.2, a.oy, stroke: acol, width: 0.8)
+              line(a.ox, a.oy - 3.2, a.ox, a.oy + 3.2, stroke: acol, width: 0.8)
+            } else {
+              rect(a.ox - 3, a.oy - 3.6, 6, 7.2, stroke: acol, width: 1.1)
+              line(a.ox - 1.8, a.oy - 1.2, a.ox + 1.8, a.oy - 1.2, stroke: acol, width: 0.8)
+              line(a.ox - 1.8, a.oy + 0.6, a.ox + 1.8, a.oy + 0.6, stroke: acol, width: 0.8)
+            }
+            if a.failed && failFlash > 0 {
+              circle(a.ox, a.oy, 14, stroke: alpha(red, 0.3 + 0.4 * abs(sin(T * 20))), width: 1.6)
+            }
+            let fpk = a.failed ? 0.55 + 0.45 * abs(sin(T * 18)) : 1
+            text(a.label, a.ox, a.oy + 18, size: 9, font: "mono", bold: true, color: alpha(a.failed ? red : foreground, fpk), align: "center")
+          }
+
+          let gbxx = bodyX
+          let gbyy = bodyY - 24 - sin(T * 3) * 1.5
+          let gcs = cos(gSH)
+          let gsn = sin(gSH)
+          if gSwingOn {
+            line(gSwAx, 0, gbxx - gcs * 15, gbyy - gsn * 15, stroke: alpha(foreground, 0.55), width: 1, cap: "round")
+          }
+          // Soft shadow under the spider, then eight long jointed legs.
+          rotate(deg(gSH), bodyX + 4, bodyY + 6) {
+            scale(1, 0.47, bodyX + 4, bodyY + 6) {
+              circle(bodyX + 4, bodyY + 6, 19, fill: alpha("#000000", 0.30))
+            }
+          }
+          for l in gLegs {
+            let lhipx = gbxx + cos(gSH + l.ang) * 7
+            let lhipy = gbyy + sin(gSH + l.ang) * 7
+            let ldx = l.x - lhipx
+            let ldy = l.y - lhipy
+            let lout = gSH + l.ang
+            let lbend = max(20, 66 - sqrt(ldx * ldx + ldy * ldy) * 0.25)
+            let lkx = lhipx + ldx / 2 + cos(lout) * lbend * 0.45
+            let lky = lhipy + ldy / 2 + sin(lout) * lbend * 0.45 - lbend
+            line(lhipx, lhipy, lkx, lky, stroke: "#8fe0cf", width: 2.6, cap: "round")
+            line(lkx, lky, l.x, l.y, stroke: "#b9f2e6", width: 1.7, cap: "round")
+            circle(lkx, lky, 2.8, fill: "#ff6b9d")
+            let ltg = find(gTargets, t => t.key == l.grip)
+            let lfootCol = l.grip != "" && ltg != null ? (ltg.failed ? red : ltg.col) : "#ff6b9d"
+            circle(l.x, l.y, l.grip != "" ? 3.6 : 2.2, fill: lfootCol)
+          }
+          let b1x = gbxx + gcs * 12 - gsn * -3.5
+          let b1y = gbyy + gsn * 12 + gcs * -3.5
+          let b2x = gbxx + gcs * 12 - gsn * 3.5
+          let b2y = gbyy + gsn * 12 + gcs * 3.5
+          let b3x = gbxx + gcs * -17 - gsn * 7
+          let b3y = gbyy + gsn * -17 + gcs * 7
+          let b4x = gbxx + gcs * -17 - gsn * -7
+          let b4y = gbyy + gsn * -17 + gcs * -7
+          path([[b1x, b1y], [b2x, b2y], [b3x, b3y], [b4x, b4y]], closed: true, fill: "#0d2a2c", stroke: "#8fe0cf", width: 2)
+          let ex = gbxx + gcs * -10
+          let ey = gbyy + gsn * -10
+          circle(ex, ey, 4, fill: "#8fe0cf")
+          circle(ex, ey, 1.8, fill: "#05070b")
+        }
+
+        // Active CLI + session (and live output rate) along the bottom.
+        let allLabels = len(labels) > 0 ? labels : ["idle · no active CLI"]
+        let sy0 = 478 - (len(allLabels) - 1) * 16
+        let rh = len(allLabels) * 16 + 12
+        rect(12, sy0 - 12, 336, rh, radius: 8, fill: alpha(background, 0.62), stroke: alpha(foreground, 0.12), width: 1)
+        for i in range(len(allLabels)) {
+          text(allLabels[i], 23, sy0 + i * 16, size: 10, font: "mono", color: alpha(len(labels) > 0 ? foreground : muted, 0.92), align: "start")
+        }
+
+        // Compact persisted Globe / Tiles switch, top right.
+        rect(252, 8, 100, 24, radius: 8 * corners, fill: alpha(background, 0.66), stroke: alpha(foreground, 0.14), width: 1)
+        rect(254, 10, 48, 20, radius: 6 * corners, fill: alpha(accent, view == "globe" ? 0.22 : 0.0), stroke: alpha(accent, view == "globe" ? 0.65 : 0.0), width: 1)
+        rect(302, 10, 48, 20, radius: 6 * corners, fill: alpha(accent, view == "tiles" ? 0.22 : 0.0), stroke: alpha(accent, view == "tiles" ? 0.65 : 0.0), width: 1)
+        text("Globe", 278, 21, size: 9, font: "mono", bold: view == "globe", color: view == "globe" ? accent : alpha(foreground, 0.62), align: "center")
+        text("Tiles", 326, 21, size: 9, font: "mono", bold: view == "tiles", color: view == "tiles" ? accent : alpha(foreground, 0.62), align: "center")
+      }
+    }
+  }
+}
