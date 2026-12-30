@@ -6,11 +6,12 @@ coding agents. Tap **Globe** (default) or **Tiles** at the top right.
 - **Globe**: type a folder path in the field below the switch (for example `~/Projects/app`) and
   press Enter, or tap ↻ to rebuild. An embedded Python builder scans that folder read-only and
   prints a compact map of its files and folders. They sit on a spinning sphere with type icons,
-  labels and linking lines, and installed coding agents orbit it as icon nodes. The spider stays
-  near the centre; if a target is at the edge or behind, a leg grips the rim and turns the globe
-  to bring it over.
-- **Tiles**: installed coding agents become scrolling outlined tiles with their names and
-  binaries. The spider winds up, strikes, anchors and lands on tiles.
+  labels and linking lines. Installed coding agents orbit it as quiet neutral icon nodes.
+- **Tiles**: installed coding agents appear as quiet scrolling outlined tiles with their names and
+  binaries, without claiming any live activity.
+- **Idle**: `android.agents` only reports installed agents, not live sessions or turns. With no
+  live activity the spider hangs from a silk thread at the top of the widget and swings gently;
+  agents and tiles are not highlighted or targeted.
 
 While there is no data, the widget shows a short message instead of an empty scene: enter a
 folder, no files in that folder, folder not found, or no agents installed. The footer lists the

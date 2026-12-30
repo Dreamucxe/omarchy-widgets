@@ -7,7 +7,7 @@ widget "File Spider" {
   background: transparent
   fps: modes.saver ? 15 : (len(active) > 0 ? 60 : 30)
 
-  meta { owl: 21; description: "Neon spider over a 3D map of a folder you choose, with installed coding agents orbiting it. Set a folder above, tap Globe/Tiles, tap ↻ to rebuild."; version: "5.1"; license: "MIT"; category: "productivity" }
+  meta { owl: 21; description: "Neon spider over a 3D map of a folder you choose, with installed coding agents orbiting quietly and the spider swinging idle at the top. Set a folder, tap Globe/Tiles or ↻."; version: "5.2"; license: "MIT"; category: "productivity" }
 
   requires { pacman: ["python"] }
 
@@ -231,9 +231,11 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
 
   let clockNow = now ?? 0
 
-  // Activity comes from the coding agents Android knows are installed.
+  // android.agents lists installed coding agents only; it has no live session
+  // or activity state. Show them quietly; with no live activity the spider
+  // stays idle, swinging from the top of the widget.
   let AGENT_COLS = ["#5ad7f2", "#ff5fc8", "#f5c451", "#8fe0cf", "#8f9bff", "#ff9f6b"]
-  let agentRows = (ag.installed ?? []).map((a, i) => ({
+  let installedRows = (ag.installed ?? []).map((a, i) => ({
     id: 100000 + i,
     cli: a.bin ?? "",
     session: "",
@@ -250,16 +252,16 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     key: a.key ?? "",
     col: AGENT_COLS[i % 6]
   }))
-  let active = agentRows
-  let activeKey = join(active.map(a => a.cli + ":" + a.key), "|")
+  let installedKey = join(installedRows.map(a => a.cli + ":" + a.key), "|")
+  let active = []
   let activeR = active.map(a => merge(a, {liveTps: 0}))
   let activeTps = 0
   let waitingNow = false
-  let labelRows = activeR.map(a => a.name + " · installed")
+  let labelRows = installedRows.map(a => a.name + " · installed")
   let labels = len(labelRows) > 3 ? take(labelRows, 2) + ["+" + str(len(labelRows) - 2) + " more agents"] : labelRows
 
   // Installed coding agents -> named tiles.
-  let evNamed = active.map(a => ({
+  let evNamed = installedRows.map(a => ({
     id: a.id,
     a: len(a.name) > 12 ? sub(a.name, 0, 11) + "…" : a.name,
     f: len(a.bin != "" ? a.bin : (a.desc != "" ? a.desc : "installed")) > 14 ? sub(a.bin != "" ? a.bin : (a.desc != "" ? a.desc : "installed"), 0, 13) + "…" : (a.bin != "" ? a.bin : (a.desc != "" ? a.desc : "installed")),
@@ -307,8 +309,8 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
   }))
   let emptyGlobeMsg = len(mapNodes) > 0 ? "" : (folderPath == "" ? "Set a folder above" : (build == null ? "Building the globe…" : (build.ok != true ? "Could not read that folder" : (mapMsg != "" ? mapMsg : "No files in that folder"))))
 
-  // Installed agents orbit the globe as action nodes.
-  let gActs = active.map(a => ({
+  // Installed agents orbit the globe quietly as nodes.
+  let gActs = installedRows.map(a => ({
     id: a.id,
     action: "agent",
     target: a.name,
@@ -396,7 +398,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
   state gSwKick = false
   state gSwDone = false
 
-  let emptyMsg = view == "tiles" ? (len(active) == 0 ? "No agents installed" : "") : emptyGlobeMsg
+  let emptyMsg = view == "tiles" ? (len(installedRows) == 0 ? "No agents installed" : "") : emptyGlobeMsg
   let gProj1 = mapSphere.map(n => merge(n, {rx: n.vx * cos(gYaw) + n.vz * sin(gYaw), rz1: -n.vx * sin(gYaw) + n.vz * cos(gYaw)}))
   let gProj2 = gProj1.map(n => merge(n, {ry: n.vy * cos(gPitch) - n.rz1 * sin(gPitch), rz: n.vy * sin(gPitch) + n.rz1 * cos(gPitch)}))
   let gProj = gProj2.map(n => merge(n, {sc: 1 + n.rz * 0.1})).map(n => merge(n, {px: CX + n.rx * RAD * n.sc, py: CY - n.ry * RAD * n.sc}))
@@ -427,7 +429,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     ox: gOrbP3[i].px, oy: gOrbP3[i].py, orz: gOrbP3[i].rz,
     otx: gOrbP3[i].tx, oty: gOrbP3[i].ty, otz: gOrbP3[i].tz
   }))
-  let gOrbT = gOrbitPos.map(x => ({
+  let gOrbT = gOrbitPos.filter(x => any(active, a => a.id == x.id)).map(x => ({
     key: x.key, x: x.ox, y: x.oy, rz: x.orz,
     tx: x.otx, ty: x.oty, tz: x.otz,
     col: x.col, failed: x.failed, action: x.action, kind: "orbit"
@@ -450,7 +452,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     T = T + d
 
     // Tiles fade out when no agent is installed; failures flash red and recoil.
-    tileFade = tileFade + ((len(active) > 0 ? 1 : 0) - tileFade) * min(1, d * 3)
+    tileFade = tileFade + ((len(installedRows) > 0 ? 1 : 0) - tileFade) * min(1, d * 3)
     failFlash = max(0, failFlash - d * 1.6)
     rec = max(0, rec - d * 2.8)
 
@@ -471,11 +473,11 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
       if view == "tiles" {
         sKey = "__reload__"
         tilePending = []
-        tileFade = len(active) > 0 ? 1 : 0
+        tileFade = len(installedRows) > 0 ? 1 : 0
         swingOn = false
         phase = "roam"
         tileIdx = -1
-        if len(active) == 0 { tiles = [] }
+        if len(installedRows) == 0 { tiles = [] }
       } else {
         gSwingOn = false
         gRest = 0.8
@@ -510,15 +512,15 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     if !simInit { simInit = true }
 
     // Installed-agent list changes reset the tiles; with no agents they fade out.
-    if view == "tiles" && simInit && sKey != activeKey {
-      sKey = activeKey
+    if view == "tiles" && simInit && sKey != installedKey {
+      sKey = installedKey
       tilePending = []
       tileIdx = -1
       phase = "roam"
       phT = 0
       strikes = 0
       swingOn = false
-      if len(active) == 0 {
+      if len(installedRows) == 0 {
         tiles = tiles.map(tl => merge(tl, {on: 0}))
         gx = sx
         gy = sy
@@ -555,7 +557,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
     // Scroll real activity tiles upward. Glow rises to the tile's on state,
     // jolt decays quickly after a strike. Empty slots recycle too, so new
     // activity always has somewhere to appear.
-    if view == "tiles" && len(tiles) > 0 && (len(active) > 0 || tileFade > 0.02) {
+    if view == "tiles" && len(tiles) > 0 && (len(installedRows) > 0 || tileFade > 0.02) {
       tiles = tiles.map(tl => merge(tl, {
         y: tl.y - 11 * d,
         glow: tl.glow + (tl.on - tl.glow) * min(1, d * 14),
@@ -616,16 +618,26 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
         swLen = max(130, min(300, sy))
         swAmp = (random() < 0.5 ? -1 : 1) * (0.3 + random() * 0.15)
       }
+      if isIdle && !swingOn {
+        // Idle: hang from the top centre and keep swinging gently.
+        swingOn = true
+        swT = 0
+        swAx = 180
+        swX0 = sx
+        swY0 = sy
+        swLen = 165
+        swAmp = 0.36
+      }
       if (isIdle || waitingNow) && swingOn {
-        // Hang from a silk thread and swing with a decaying pendulum.
+        // Hang from a silk thread and swing; idle keeps a steady gentle arc.
         swT = swT + d
-        let sAng = sin(swT * 3) * swAmp * pow(0.77880078, swT)
+        let sAng = sin(swT * (isIdle ? 1.75 : 3)) * swAmp * (isIdle ? 1 : pow(0.77880078, swT))
         let tx = swAx + sin(sAng) * swLen
         let ty = cos(sAng) * swLen
         let e = [min(1, swT * 2.5)].map(smooth)[0]
         sx = clamp(lerp(swX0, tx, e), 36, 324)
         sy = clamp(lerp(swY0, ty, e), 55, 440)
-        bz = 48
+        bz = isIdle ? 36 : 48
         let rawTurn = (pi / 2 - sAng) - sh
         sh = sh + clamp(atan2(sin(rawTurn), cos(rawTurn)), -3 * d, 3 * d)
         let twave = sh - 1.9 + sin(T * 9) * 0.5
@@ -641,7 +653,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
             : lerp(l.z, 24 + sin(T * 5 + l.i + l.s) * 9, min(1, d * 9)),
           k: 1, grip: false, free: 0, hit: 0
         }))
-        if swT > 5 && !waitingNow {
+        if swT > 5 && !waitingNow && !isIdle {
           swingOn = false
           legs = legs.map(l => merge(l, {
             sx: l.x, sy: l.y, sz: l.z,
@@ -1030,7 +1042,8 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
         gSpin = gSpin * pow(0.45, d)
         if abs(gSpin) < 0.05 { gSpin = 0 }
       }
-      // Hang from silk for a permission wait, or sometimes while idle.
+      // Hang from silk for a permission wait, or swing gently at the top
+      // whenever there is no live CLI activity.
       if waitingNow && !gSwingOn {
         gSwingOn = true
         gSwT = 0
@@ -1045,27 +1058,25 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
         gSpin = 0
         gLegs = gLegs.map(l => merge(l, {grip: "", k: 1}))
       } else if len(active) == 0 && !gSwingOn {
-        gRest = gRest - d
-        if gRest < 0 {
-          gSwingOn = true
-          gSwT = 0
-          gSwAx = 140 + random() * 80
-          gSwX0 = gSX
-          gSwY0 = gSY
-          gSwLen = 170 + random() * 80
-          gSwAmp = (random() < 0.5 ? -1 : 1) * (0.3 + random() * 0.15)
-          gSwDir = random() < 0.5 ? -1 : 1
-          gSwKick = random() < 0.6
-          gSwDone = false
-          gSpin = 0
-          gLegs = gLegs.map(l => merge(l, {grip: "", k: 1}))
-        }
+        gSwingOn = true
+        gSwT = 0
+        gSwAx = 180
+        gSwX0 = gSX
+        gSwY0 = gSY
+        gSwLen = 150
+        gSwAmp = 0.36
+        gSwDir = 1
+        gSwKick = false
+        gSwDone = true
+        gSpin = 0
+        gLegs = gLegs.map(l => merge(l, {grip: "", k: 1}))
       }
       // An action arriving after a permission reply cancels the wait hang.
       if gSwingOn && len(active) > 0 && !waitingNow { gSwT = max(gSwT, 5.1) }
       if gSwingOn {
         gSwT = gSwT + d
-        let hangA = gSwDir * sin(gSwT * 2.6) * 0.6 * pow(0.88692044, gSwT)
+        let idleSwing = len(active) == 0
+        let hangA = gSwDir * sin(gSwT * (idleSwing ? 1.75 : 2.6)) * (idleSwing ? gSwAmp : 0.6 * pow(0.88692044, gSwT))
         let hk = min(1, gSwT * 1.8)
         let he = hk * hk * (3 - 2 * hk)
         gSX = clamp(lerp(gSwX0, gSwAx + sin(hangA) * gSwLen, he), 30, 330)
@@ -1086,7 +1097,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
             : lerp(l.y, lerp(gSY, gSY + sin(gSH + l.ang) * l.r, 0.55) + cos(T * 6 + l.i * 2 + l.s) * 5, min(1, d * 10)),
           k: 1, grip: ""
         }))
-        if gSwT > 5 && !waitingNow {
+        if gSwT > 5 && !waitingNow && len(active) > 0 {
           gSwingOn = false
           gRest = 2 + random() * 3
           let nr0 = gLegs.map(l => 74 + random() * 40)
@@ -1299,7 +1310,7 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
                 if !tl.empty && tl.y > -60 && tl.y < 510 {
                   let jx = sin(T * 60) * tl.jolt * 4 * (tl.x < 180 ? 1 : -1)
                   let tx = tl.x + jx
-                  let tc = tl.failed ? red : tl.col
+                  let tc = tl.failed ? red : (len(active) > 0 ? tl.col : muted)
                   let fl = tl.failed ? (0.35 + 0.35 * abs(sin(T * 20)) + failFlash * 0.3) : failFlash * 0.25
                   let ta = 0.06 + tl.glow * 0.38 + fl * 0.14
                   let ts = 0.45 + tl.glow * 0.55 + fl * 0.4
@@ -1415,15 +1426,16 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
             let tcol = gFocusTg.failed ? red : gFocusTg.col
             circle(gTurnX, gTurnY, 5 + 1.5 * abs(sin(T * 7)), stroke: alpha(tcol, 0.65), width: 1.2)
           }
-          // Installed coding agents orbit the globe as icon nodes.
+          // Installed coding agents orbit the globe quietly as icon nodes.
           if len(gProj) > 0 {
             for a in gOrbitPos {
-              let acol = a.failed ? red : a.col
-              let pulse = 0.14 + 0.08 * sin(T * 4 + num(a.id, 0))
-              circle(a.ox, a.oy, 9, fill: alpha(acol, pulse), stroke: alpha(acol, 0.85), width: 1.2)
+              let orbitBusy = len(active) > 0
+              let acol = orbitBusy ? (a.failed ? red : a.col) : foreground
+              let pulse = orbitBusy ? 0.14 + 0.08 * sin(T * 4 + num(a.id, 0)) : 0.04
+              circle(a.ox, a.oy, 9, fill: alpha(acol, pulse), stroke: alpha(acol, orbitBusy ? 0.85 : 0.3), width: 1.2)
               if a.action == "agent" {
                 if a.icon != "" {
-                  image(a.icon, a.ox - 7, a.oy - 7, 14, 14)
+                  image(a.icon, a.ox - 6, a.oy - 6, 12, 12)
                 } else {
                   text(sub(a.raw, 0, 1), a.ox, a.oy + 0.5, size: 9, font: "mono", bold: true, color: acol, align: "center")
                 }
@@ -1441,10 +1453,12 @@ out({"folder": folder, "name": clean(base, 64), "nodes": nodes, "edges": edges, 
               if a.failed && failFlash > 0 {
                 circle(a.ox, a.oy, 14, stroke: alpha(red, 0.3 + 0.4 * abs(sin(T * 20))), width: 1.6)
               }
-              let fpk = a.failed ? 0.55 + 0.45 * abs(sin(T * 18)) : 1
-              let lpk = clamp((a.orz - 0.25) * 3, 0, 1)
-              if lpk > 0.05 {
-                text(a.label, a.ox, a.oy + 18, size: 9, font: "mono", bold: true, color: alpha(a.failed ? red : foreground, fpk * lpk), align: "center")
+              if orbitBusy {
+                let fpk = a.failed ? 0.55 + 0.45 * abs(sin(T * 18)) : 1
+                let lpk = clamp((a.orz - 0.25) * 3, 0, 1)
+                if lpk > 0.05 {
+                  text(a.label, a.ox, a.oy + 18, size: 9, font: "mono", bold: true, color: alpha(a.failed ? red : foreground, fpk * lpk), align: "center")
+                }
               }
             }
           }
