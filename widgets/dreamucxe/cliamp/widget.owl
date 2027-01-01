@@ -1,0 +1,232 @@
+widget "cliamp" {
+  page: 5
+  order: 1
+  size: 5x4
+  minSize: 4x3
+  padding: 0
+
+  meta { owl: 12; description: "cliamp, the retro terminal music player: song name, visualizer bars, settings and up next on the tile, tap to expand the full player"; version: "1.2.1"; license: "MIT"; category: "media" }
+
+  requires { pacman: ["tmux"] }
+
+  // Translucent tile, like the clear monitor widget: cliamp draws on the
+  // terminal's default background, so its own colors stay and the wallpaper
+  // shows through. One tmux session keeps the tile and the expanded view on
+  // the same cliamp process, so playback and controls stay in sync.
+  background: alpha(background, 0.12)
+  onTap: screen()
+
+  let cmd = "d=\"$HOME/.local/state/cliamp-widget\"; mkdir -p \"$d\"; [ -s \"$d/tmux.conf\" ] || printf '%s\\n' 'set -g status off' 'set -g prefix None' 'unbind C-b' 'set -g default-terminal \"tmux-256color\"' 'set -as terminal-features \",*:RGB\"' 'set -g window-size largest' 'set -g destroy-unattached on' 'set -g escape-time 0' > \"$d/tmux.conf\"; exec tmux -L cliamp-widget -f \"$d/tmux.conf\" new-session -A -s cliamp cliamp"
+
+  // The tile shows what cliamp is playing: track name, Bars visualizer,
+  // settings and the next two tracks, read from cliamp's own API.
+  source st = cmd("cliamp status --json") every 1s json status
+  source vis = stream("while true; do cliamp visstream --fps 15 2>/dev/null || sleep 1; done") json
+
+  let ok = st != null && st.ok && st.out != null
+  let track = ok ? st.out.track : null
+  let queue = ok ? st.out.queue : null
+  let settings = ok ? st.out.settings : null
+  let song = st == null ? "…" : !st.ok ? "tap to open cliamp" : (track != null && track.title != null && track.title != "" ? track.title : "no track loaded")
+  let bands = vis != null && vis.bands != null ? vis.bands : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let sourceName = track != null && track.path != null ? (startsWith(track.path, "spotify:") ? "Spotify" : (startsWith(track.path, "http") ? "Radio" : "Local")) : "—"
+  let volDb = settings != null && settings.volume != null ? settings.volume : 0
+  let volText = (volDb >= 0 ? "+" : "") + fixed(volDb, 0) + " dB"
+  let eqText = settings != null && settings.eq != null && settings.eq.preset != null ? settings.eq.preset : "—"
+  let shfText = queue != null && queue.shuffle == true ? "On" : "Off"
+  let rptText = queue != null && queue.repeat != null ? capitalize(str(queue.repeat)) : "Off"
+  let spdText = settings != null && settings.speed != null ? fixed(settings.speed, 1) + "x" : "1.0x"
+  let nextOffset = queue != null && queue.index != null && queue.index >= 0 ? int(queue.index) + 1 : 0
+  source nx = cmd("cliamp remote call queue.list offset=${int(nextOffset)} limit=3") every 2s json status
+  let nextItems = nx != null && nx.ok && nx.out != null && nx.out.items != null ? nx.out.items.take(2) : []
+
+  // The terminal key bar shown in the expanded view, since the launcher's
+  // own bar only sits over home and Linux app windows.
+  source kb = android.modifiers
+  state down = ""
+  let keyRows = [
+    [
+      {label: "esc", key: "esc"},
+      {label: "/", key: "/"},
+      {label: "-", key: "-"},
+      {label: "home", key: "home"},
+      {label: "↑", key: "up", repeats: true},
+      {label: "end", key: "end"},
+      {label: "pgup", key: "pgup", repeats: true},
+      {label: "copy", key: "ctrl+insert"},
+      {label: "|", key: "|"}
+    ],
+    [
+      {label: "tab", key: "tab"},
+      {label: "ctrl", latch: "ctrl"},
+      {label: "alt", latch: "alt"},
+      {label: "shift", latch: "shift"},
+      {label: "←", key: "left", repeats: true},
+      {label: "↓", key: "down", repeats: true},
+      {label: "→", key: "right", repeats: true},
+      {label: "pgdn", key: "pgdn", repeats: true},
+      {label: "paste", key: "shift+insert"},
+      {label: "spotify", key: "S", fontSize: 8}
+    ]
+  ]
+
+  component KeyPlain(k) {
+    Box {
+      fill: true
+      align: center
+      radius: 8 * corners
+      background: down == k.label ? accent : surface
+      repeats: k.repeats ?? false
+      onPress: {
+        if repeat == 0 {
+          down = k.label
+          haptic()
+        }
+        pressKey(k.key)
+      }
+      onRelease: down = ""
+      Text { text: k.label; font: mono; fontSize: k.fontSize ?? 12; maxLines: 1; align: center; color: down == k.label ? background : foreground }
+    }
+  }
+
+  component KeyLatched(k) {
+    let held = get(kb ?? {}, k.latch, "off")
+    let tint = held == "locked" ? background : held == "once" ? accent : foreground
+    Box {
+      fill: true
+      align: center
+      radius: 8 * corners
+      background: held == "locked" ? accent : surface
+      border: held == "once" ? 2 : 0
+      borderColor: accent
+      onPress: haptic()
+      onTap: latch(k.latch)
+      onLongPress: latch(k.latch, "locked")
+      Text { text: k.label; font: mono; fontSize: 12; align: center; color: tint }
+    }
+  }
+
+  Box {
+    fill: true
+    frost: 18
+    // Keeps the shared cliamp process alive while the widget exists; the
+    // frosted panel below covers it on the tile.
+    Terminal {
+      command: cmd
+      fill: true
+      fontSize: 7
+    }
+    // Tile: song name, Bars visualizer, settings and Up next.
+    Box {
+      fill: true
+      frost: 18
+      background: alpha(background, 0.12)
+      onTap: screen()
+      Column {
+        fill: true
+        padding: 8
+        gap: 3
+        Text { text: song; color: accent; font: mono; fontSize: 12; maxLines: 1 }
+        Row {
+          weight: 1
+          fill: width
+          gap: 8
+          Box {
+            weight: 1
+            fill: height
+            Canvas {
+              fill: true
+              let n = max(1, len(bands))
+              let slot = width / n
+              let gap = slot * 0.28
+              let bw = slot - gap
+              for i in range(n) {
+                let v = clamp(bands[i] ?? 0, 0, 1)
+                let h = v * height
+                let x = i * slot + gap / 2
+                if h > 0 {
+                  rect(x, height - min(h, height * 0.3), bw, min(h, height * 0.3), fill: green)
+                }
+                if h > height * 0.3 {
+                  rect(x, height - min(h, height * 0.6), bw, min(h, height * 0.6) - height * 0.3, fill: yellow)
+                }
+                if h > height * 0.6 {
+                  rect(x, height - h, bw, h - height * 0.6, fill: red)
+                }
+              }
+            }
+          }
+          Column {
+            width: 96
+            gap: 1
+            Text { spans: [{text: "SRC ", color: muted}, {text: sourceName, color: accent}]; font: mono; fontSize: 9; maxLines: 1 }
+            Text { spans: [{text: "VOL ", color: muted}, {text: volText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
+            Text { spans: [{text: "EQ  ", color: muted}, {text: eqText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
+            Text { spans: [{text: "SHF ", color: muted}, {text: shfText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
+            Text { spans: [{text: "RPT ", color: muted}, {text: rptText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
+            Text { spans: [{text: "SPD ", color: muted}, {text: spdText, color: foreground}]; font: mono; fontSize: 9; maxLines: 1 }
+          }
+        }
+        Column {
+          gap: 0
+          Text { text: "Up next"; color: muted; font: mono; fontSize: 9; maxLines: 1 }
+          if len(nextItems) == 0 {
+            Text { text: "—"; color: muted; font: mono; fontSize: 9; maxLines: 1 }
+          } else {
+            for t, i in nextItems {
+              Text { text: "${pad(str((t.index ?? i) + 1), 2, "0")}  ${t.title ?? ""}"; color: foreground; font: mono; fontSize: 9; maxLines: 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  screen {
+    title: "cliamp"
+    Box {
+      fill: true
+      background: alpha(background, 0.12)
+      frost: 18
+      Column {
+        fill: true
+        gap: 0
+        Terminal {
+          command: cmd
+          weight: 1
+          fill: width
+        }
+        Column {
+          padding: [6, 4, 6, 6]
+          gap: 0
+          Column {
+            gap: 0
+            padding: 3
+            background: background
+            border: 1
+            borderColor: border
+            radius: 12 * corners
+            for row in keyRows {
+              Row {
+                height: 38
+                gap: 0
+                for k in row {
+                  Box {
+                    weight: 1
+                    fill: height
+                    padding: 3
+                    if k.latch != null {
+                      KeyLatched { k: k }
+                    } else {
+                      KeyPlain { k: k }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
